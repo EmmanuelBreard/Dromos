@@ -2,8 +2,8 @@
 //  CompletedSegmentGraphView.swift
 //  Dromos
 //
-//  Strava-driven horizontal bar chart for completed-session cards (DRO-223 Phase 4).
-//  One bar per Strava lap; width encodes lap distance share; height encodes sport-normalized
+//  HealthKit-driven horizontal bar chart for completed-session cards (DRO-223 Phase 4).
+//  One bar per HealthKit lap; width encodes lap distance share; height encodes sport-normalized
 //  intensity from `LapIntensityCalculator`. Drag-and-hold tooltip surfaces per-lap detail.
 //
 //  Intentional divergences from `WorkoutGraphView`:
@@ -18,15 +18,15 @@ import SwiftUI
 
 // MARK: - CompletedSegmentGraphView
 
-/// Strava-driven horizontal bar chart shown on completed-session cards.
+/// HealthKit-driven horizontal bar chart shown on completed-session cards.
 ///
-/// One bar per Strava lap; width by lap distance share; height by sport-normalized
+/// One bar per HealthKit lap; width by lap distance share; height by sport-normalized
 /// intensity from `LapIntensityCalculator`. Drag-and-hold tooltip shows per-lap detail.
 struct CompletedSegmentGraphView: View {
 
     // MARK: Inputs
 
-    let laps: [StravaLap]
+    let laps: [WorkoutLap]
     let sport: String
     let vma: Double?
     let ftp: Int?
@@ -198,7 +198,7 @@ struct CompletedSegmentGraphView: View {
     /// - Duration · distance compact
     /// - Avg HR (omitted if nil)
     private func lapTooltipView(
-        for lap: StravaLap,
+        for lap: WorkoutLap,
         lapNumber: Int,
         intensity: Int?
     ) -> some View {
@@ -251,7 +251,7 @@ struct CompletedSegmentGraphView: View {
     /// - Bike: avg speed (km/h) if available; avg watts if speed unavailable and watts > 0; omit otherwise
     /// - Swim: swim pace `/100m`
     /// - Default: running pace (safe fallback for unknown sports)
-    private func primaryMetric(for lap: StravaLap) -> String? {
+    private func primaryMetric(for lap: WorkoutLap) -> String? {
         switch sport.lowercased() {
         case "run":
             guard let speed = lap.averageSpeed, speed > 0 else { return "—" }
@@ -314,7 +314,7 @@ struct CompletedSegmentGraphView: View {
     ///
     /// Extracted from the GeometryReader closure so the imperative for-loop doesn't
     /// conflict with the surrounding @ViewBuilder result builder.
-    private func barCenters(for laps: [StravaLap], totalDistance: Double, usableWidth: CGFloat) -> [CGFloat] {
+    private func barCenters(for laps: [WorkoutLap], totalDistance: Double, usableWidth: CGFloat) -> [CGFloat] {
         let barWidths: [CGFloat] = laps.map { lap in
             max(CGFloat((lap.distance ?? 0) / totalDistance) * usableWidth, 2)
         }
@@ -376,7 +376,7 @@ struct CompletedSegmentGraphView: View {
         (speed: 3.33, dist: 800,  elapsed: 240, hr: 135),  // cool-down 5:00/km
     ]
     let laps = lapData.enumerated().map { i, d in
-        StravaLap(
+        WorkoutLap(
             id: UUID(),
             activityId: UUID(),
             lapIndex: i,
@@ -387,9 +387,7 @@ struct CompletedSegmentGraphView: View {
             averageCadence: nil,
             averageWatts: nil,
             averageHeartrate: d.hr,
-            maxHeartrate: d.hr + 10,
-            startIndex: nil,
-            endIndex: nil
+            maxHeartrate: d.hr + 10
         )
     }
     return CompletedSegmentGraphView(
@@ -409,18 +407,18 @@ struct CompletedSegmentGraphView: View {
 ///    Expected: bars with varying mid-tone heights, height driven by HR spread.
 #Preview("Bike — no power, no FTP (HR-normalized)") {
     let laps = [
-        StravaLap(id: UUID(), activityId: UUID(), lapIndex: 0, elapsedTime: 600, movingTime: 590,
+        WorkoutLap(id: UUID(), activityId: UUID(), lapIndex: 0, elapsedTime: 600, movingTime: 590,
                   distance: 4500, averageSpeed: 7.5, averageCadence: 85, averageWatts: 0,
-                  averageHeartrate: 130, maxHeartrate: 145, startIndex: nil, endIndex: nil),
-        StravaLap(id: UUID(), activityId: UUID(), lapIndex: 1, elapsedTime: 580, movingTime: 570,
+                  averageHeartrate: 130, maxHeartrate: 145),
+        WorkoutLap(id: UUID(), activityId: UUID(), lapIndex: 1, elapsedTime: 580, movingTime: 570,
                   distance: 4600, averageSpeed: 7.9, averageCadence: 88, averageWatts: nil,
-                  averageHeartrate: 145, maxHeartrate: 158, startIndex: nil, endIndex: nil),
-        StravaLap(id: UUID(), activityId: UUID(), lapIndex: 2, elapsedTime: 560, movingTime: 550,
+                  averageHeartrate: 145, maxHeartrate: 158),
+        WorkoutLap(id: UUID(), activityId: UUID(), lapIndex: 2, elapsedTime: 560, movingTime: 550,
                   distance: 4700, averageSpeed: 8.4, averageCadence: 90, averageWatts: nil,
-                  averageHeartrate: 160, maxHeartrate: 170, startIndex: nil, endIndex: nil),
-        StravaLap(id: UUID(), activityId: UUID(), lapIndex: 3, elapsedTime: 590, movingTime: 580,
+                  averageHeartrate: 160, maxHeartrate: 170),
+        WorkoutLap(id: UUID(), activityId: UUID(), lapIndex: 3, elapsedTime: 590, movingTime: 580,
                   distance: 4550, averageSpeed: 7.7, averageCadence: 87, averageWatts: nil,
-                  averageHeartrate: 150, maxHeartrate: 162, startIndex: nil, endIndex: nil),
+                  averageHeartrate: 150, maxHeartrate: 162),
     ]
     return CompletedSegmentGraphView(
         laps: laps, sport: "bike",
@@ -450,7 +448,7 @@ struct CompletedSegmentGraphView: View {
         (speed: 100.0/108, hr: 132), // cool-down
     ]
     let laps = lapData.enumerated().map { i, d in
-        StravaLap(
+        WorkoutLap(
             id: UUID(),
             activityId: UUID(),
             lapIndex: i,
@@ -461,9 +459,7 @@ struct CompletedSegmentGraphView: View {
             averageCadence: nil,
             averageWatts: nil,
             averageHeartrate: d.hr,
-            maxHeartrate: d.hr + 8,
-            startIndex: nil,
-            endIndex: nil
+            maxHeartrate: d.hr + 8
         )
     }
     return CompletedSegmentGraphView(
@@ -485,7 +481,7 @@ struct CompletedSegmentGraphView: View {
 ///    This is the visual proof of the calculator/renderer contract.
 #Preview("Run — All-nil fallback (uniform speed, no VMA)") {
     let laps = (0..<5).map { i in
-        StravaLap(
+        WorkoutLap(
             id: UUID(),
             activityId: UUID(),
             lapIndex: i,
@@ -496,9 +492,7 @@ struct CompletedSegmentGraphView: View {
             averageCadence: nil,
             averageWatts: nil,
             averageHeartrate: 155,
-            maxHeartrate: 165,
-            startIndex: nil,
-            endIndex: nil
+            maxHeartrate: 165
         )
     }
     return CompletedSegmentGraphView(

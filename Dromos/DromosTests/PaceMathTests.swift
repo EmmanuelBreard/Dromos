@@ -288,7 +288,6 @@ private func makeMinimalUser() -> User {
         maxHr: nil,
         birthYear: nil,
         onboardingCompleted: false,
-        stravaAthleteId: nil,
         createdAt: Date(),
         updatedAt: Date()
     )

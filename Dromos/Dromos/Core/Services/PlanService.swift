@@ -9,17 +9,13 @@ import Combine
 import Foundation
 import Supabase
 
-/// Service for generating training plans via Edge Function.
-/// The request returns immediately; this service polls until the plan is ready.
+/// Loads the active plan and coordinates rescheduling and feedback.
 @MainActor
 final class PlanService: ObservableObject {
 
     // MARK: - Published Properties
 
-    /// Whether plan generation is currently in progress.
-    @Published private(set) var isGenerating: Bool = false
-
-    /// Last error message from plan generation, nil if no error.
+    @Published private(set) var revision = 0
     @Published var errorMessage: String?
 
     /// Current training plan, nil if not loaded.
@@ -41,67 +37,6 @@ final class PlanService: ObservableObject {
 
     // MARK: - Public Methods
 
-    /// Generate a training plan for the current user.
-    /// Calls the `generate-plan` Edge Function which reads the user's profile server-side.
-    /// The Bearer token is sent automatically by the SDK from the current session.
-    /// - Throws: Error if generation fails
-    func generatePlan() async throws {
-        isGenerating = true
-        errorMessage = nil
-
-        defer { isGenerating = false }
-
-        do {
-            // Invoke the Edge Function. It creates the plan row and returns immediately
-            // while generation continues. Polling below waits until it finishes.
-            try await client.functions.invoke("generate-plan")
-
-            // Poll the DB until the plan reaches status='active' or 'failed'.
-            let session = try await client.auth.session
-            try await pollForPlanCompletion(userId: session.user.id)
-        } catch {
-            // Map various error types to user-friendly messages
-            if let functionsError = error as? FunctionsError {
-                switch functionsError {
-                case .httpError(let code, let data):
-                    // 401 from gateway = missing or invalid session
-                    if code == 401 {
-                        let message = "Your session has expired. Please sign in again."
-                        self.errorMessage = message
-                        throw PlanGenerationError.serverError(message)
-                    }
-                    // HTTP error from Edge Function
-                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let errorMessage = json["error"] as? String {
-                        self.errorMessage = errorMessage
-                        throw PlanGenerationError.serverError(errorMessage)
-                    } else {
-                        let message = "Plan generation failed (HTTP \(code)). Please try again."
-                        self.errorMessage = message
-                        throw PlanGenerationError.serverError(message)
-                    }
-                case .relayError:
-                    // Network/timeout error
-                    let userMessage = "Unable to connect to the server. Please check your internet connection and try again."
-                    self.errorMessage = userMessage
-                    throw PlanGenerationError.networkError(userMessage)
-                @unknown default:
-                    let message = "An unexpected error occurred. Please try again."
-                    self.errorMessage = message
-                    throw PlanGenerationError.unknown(message)
-                }
-            } else if let planError = error as? PlanGenerationError {
-                // Re-throw our custom errors (already have errorMessage set)
-                throw planError
-            } else {
-                // Generic error
-                let message = "Plan generation failed. Please try again."
-                self.errorMessage = message
-                throw PlanGenerationError.unknown(error.localizedDescription)
-            }
-        }
-    }
-
     /// Fetch the full training plan for a user.
     /// Performs a nested query to fetch training_plans → plan_weeks → plan_sessions.
     /// - Parameter userId: The user's ID
@@ -113,27 +48,28 @@ final class PlanService: ObservableObject {
         defer { isLoadingPlan = false }
 
         do {
-            // Nested select: training_plans → plan_weeks → plan_sessions
-            // PostgREST nested selects don't guarantee order, so we sort client-side
-            let response: TrainingPlan = try await client
-                .from("training_plans")
-                .select("*, plan_weeks(*, plan_sessions(*))")
-                .eq("user_id", value: userId.uuidString)
-                .eq("status", value: "active")
-                .single()
-                .execute()
-                .value
-
-            var sortedPlan = response
-            sortPlan(&sortedPlan)
-            self.trainingPlan = sortedPlan
+            try await loadPlan(userId: userId)
         } catch {
             errorMessage = "Failed to load training plan"
             throw error
         }
     }
 
-    /// Clear the cached training plan (e.g., on sign out).
+    private func loadPlan(userId: UUID) async throws {
+        let plans: [TrainingPlan] = try await client.from("training_plans")
+            .select("*, plan_weeks(*, plan_sessions(*))")
+            .eq("user_id", value: userId.uuidString)
+            .eq("status", value: "active")
+            .execute().value
+        if var plan = plans.first {
+            sortPlan(&plan)
+            trainingPlan = plan
+        } else {
+            trainingPlan = nil
+        }
+        revision += 1
+    }
+
     func clearPlan() {
         trainingPlan = nil
         errorMessage = nil
@@ -253,6 +189,7 @@ final class PlanService: ObservableObject {
         // --- Persist to Supabase ---
         do {
             try await client.rpc("reorder_sessions", params: ["session_updates": sessionUpdates]).execute()
+            revision += 1
         } catch {
             trainingPlan = snapshot
             errorMessage = "Failed to save session order. Please try again."
@@ -262,7 +199,7 @@ final class PlanService: ObservableObject {
     /// Returns per-sport (done, total) totals in minutes for a single week.
     ///
     /// - `total` = sum of `session.durationMinutes` grouped by `lower(session.sport)`.
-    /// - `done`  = sum of `Int(activity.movingTime / 60)` for sessions matched to a Strava
+    /// - `done`  = sum of `Int(activity.durationSeconds / 60)` for sessions matched to a HealthKit
     ///   activity via `SessionMatcher.matchWithUnscheduled()`, PLUS unscheduled activity
     ///   minutes for any swim / bike / run activity not consumed by a planned session match.
     ///   Unscheduled minutes add to `done` only — `total` (the plan denominator) is unchanged.
@@ -283,7 +220,7 @@ final class PlanService: ObservableObject {
     // once a 2nd caller appears. The view currently re-wraps in SportProgressStrip.SportTotals.
     func weeklySportTotals(
         for week: PlanWeek,
-        with activities: [StravaActivity]
+        with activities: [WorkoutActivity]
     ) -> [String: (done: Int, total: Int)] {
 
         var result: [String: (done: Int, total: Int)] = [
@@ -318,19 +255,16 @@ final class PlanService: ObservableObject {
             guard ["swim", "bike", "run"].contains(key) else { continue }
             result[key, default: (0, 0)].total += session.durationMinutes
             if case .completed(let activity) = matchResult.statuses[session.id] ?? .planned {
-                result[key, default: (0, 0)].done += Int((Double(activity.movingTime) / 60.0).rounded())
+                result[key, default: (0, 0)].done += Int((Double(activity.durationSeconds) / 60.0).rounded())
             }
         }
 
-        // Unscheduled activities: add their movingTime minutes to `done` only.
-        // These are swim / bike / run activities not consumed by any planned match —
-        // `matchWithUnscheduled` already filters to those three sports and excludes
-        // activities that were matched, so no double-counting is possible here.
+        // Only triathlon workouts contribute to the three progress bars.
         let trackedSports: Set<String> = ["swim", "bike", "run"]
         for activity in matchResult.unscheduledByDay.values.flatMap({ $0 }) {
             guard let sport = activity.normalizedSport?.lowercased(),
                   trackedSports.contains(sport) else { continue }
-            result[sport, default: (0, 0)].done += Int((Double(activity.movingTime) / 60.0).rounded())
+            result[sport, default: (0, 0)].done += Int((Double(activity.durationSeconds) / 60.0).rounded())
         }
 
         return result
@@ -339,53 +273,15 @@ final class PlanService: ObservableObject {
     /// Silently refreshes the training plan without showing a loading spinner.
     /// Used for background updates (e.g. feedback generation) that should not disrupt the UI.
     func refreshPlan(userId: UUID) async {
-        do {
-            let response: TrainingPlan = try await client
-                .from("training_plans")
-                .select("*, plan_weeks(*, plan_sessions(*))")
-                .eq("user_id", value: userId.uuidString)
-                .eq("status", value: "active")
-                .single()
-                .execute()
-                .value
-
-            var sortedPlan = response
-            sortPlan(&sortedPlan)
-            self.trainingPlan = sortedPlan
-        } catch {
-            // Silent failure — don't set errorMessage for background refreshes
-            print("Background plan refresh failed: \(error)")
-        }
+        try? await loadPlan(userId: userId)
     }
 
-    /// Generates AI coach feedback for every completed session in the plan that
-    /// currently has `feedback == nil`. Idempotent — sessions with feedback are
-    /// skipped (Edge Function double-checks). Calls fire sequentially to avoid
-    /// OpenAI rate limits. After the loop, the plan is refreshed once so the UI
-    /// reflects the new feedback values.
-    ///
-    /// No-op when Strava is not connected, the plan is not loaded, the plan has
-    /// no sessions missing feedback, or another generation pass is already in flight.
-    ///
-    /// Intentionally crosses the service-layer boundary (takes both `StravaService`
-    /// and `ProfileService` as parameters) because feedback orchestration spans
-    /// plan + activity + profile state; no other service is the natural home.
-    func generatePendingFeedback(
-        stravaService: StravaService,
-        profileService: ProfileService
-    ) async {
-        guard profileService.user?.isStravaConnected == true else { return }
+    func generatePendingFeedback(repository: ActivityRepository) async {
         guard let plan = trainingPlan else { return }
         guard !isGeneratingFeedback else { return }
         isGeneratingFeedback = true
         defer { isGeneratingFeedback = false }
 
-        let hasPending = plan.planWeeks.contains { week in
-            week.planSessions.contains { $0.feedback == nil }
-        }
-        guard hasPending else { return }
-
-        // Build (session, date) tuples across the entire plan.
         let sessionsWithDates: [(session: PlanSession, date: Date)] = plan.planWeeks
             .flatMap { week -> [(session: PlanSession, date: Date)] in
                 guard let weekStart = week.startDateAsDate else { return [] }
@@ -395,13 +291,11 @@ final class PlanService: ObservableObject {
                 }
             }
 
-        // Pad fetch range ±1 day to handle UTC ↔ local timezone boundaries (Strava start_date is UTC; matcher uses start_date_local).
         let dates = sessionsWithDates.map(\.date)
         guard let minDate = dates.min(), let maxDate = dates.max() else { return }
-        let startDate = Calendar.current.date(byAdding: .day, value: -1, to: minDate) ?? minDate
         let endDate = Calendar.current.date(byAdding: .day, value: 1, to: maxDate) ?? maxDate
 
-        let activities = await stravaService.fetchActivities(from: startDate, to: endDate)
+        let activities = await repository.fetchActivities(from: minDate, to: endDate)
         let statuses = SessionMatcher.match(sessions: sessionsWithDates, activities: activities)
 
         // Build a sessionId → (session, date) lookup once so we can sort + skip the
@@ -414,70 +308,22 @@ final class PlanService: ObservableObject {
         // Most-recent-first so newly completed sessions get feedback before older backfill.
         let pending: [(sessionId: UUID, activityId: UUID, date: Date)] = statuses.compactMap { (sessionId, status) in
             guard case .completed(let activity) = status else { return nil }
-            guard let pair = sessionsById[sessionId], pair.session.feedback == nil else { return nil }
+            guard let pair = sessionsById[sessionId], pair.session.feedback == nil || pair.session.matchedWorkoutId != activity.id else { return nil }
             return (sessionId, activity.id, pair.date)
         }
         .sorted { $0.date > $1.date }
 
         var didGenerate = false
         for item in pending {
-            let feedback = await stravaService.generateSessionFeedback(
-                sessionId: item.sessionId,
-                activityId: item.activityId
-            )
-            if feedback != nil { didGenerate = true }
-        }
-
-        if didGenerate {
-            await refreshPlan(userId: plan.userId)
-        }
-    }
-
-    // MARK: - Private Methods
-
-    /// Polls the DB every 3 seconds until the latest plan reaches 'active' or 'failed'.
-    /// A full plan can take a few minutes (the edge function keeps running after the
-    /// request returns). 8 minutes covers that, including a slow model, without
-    /// reporting a timeout while generation is still in progress.
-    private func pollForPlanCompletion(userId: UUID) async throws {
-        struct PlanStatusResult: Codable {
-            let status: String
-            let errorMessage: String?
-        }
-
-        // 160 × 3s = 8 minutes.
-        for _ in 0..<160 {
-            try await Task.sleep(nanoseconds: 3_000_000_000)
-
-            let results: [PlanStatusResult] = try await client
-                .from("training_plans")
-                .select("status, error_message")
-                .eq("user_id", value: userId.uuidString)
-                .order("created_at", ascending: false)
-                .limit(1)
-                .execute()
-                .value
-
-            guard let plan = results.first else { continue }
-
-            switch plan.status {
-            case "active":
-                return
-            case "failed":
-                let detail = plan.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let msg = (detail?.isEmpty == false)
-                    ? detail!
-                    : "Plan generation failed. Please try again."
-                self.errorMessage = msg
-                throw PlanGenerationError.serverError(msg)
-            default:
-                continue
+            guard !Task.isCancelled, client.auth.currentUser?.id == plan.userId else { break }
+            do {
+                try await repository.generateSessionFeedback(sessionId: item.sessionId, activityId: item.activityId)
+                didGenerate = true
+            } catch {
+                if let failure = error as? FunctionsError, case .httpError(429, _) = failure { break }
             }
         }
-
-        let msg = "Plan generation timed out. Please try again."
-        self.errorMessage = msg
-        throw PlanGenerationError.networkError(msg)
+        if didGenerate { await refreshPlan(userId: plan.userId) }
     }
 
     // MARK: - Private Helpers
@@ -530,24 +376,3 @@ private struct SessionReorderItem: Sendable, Encodable {
         try container.encode(orderInDay, forKey: .orderInDay)
     }
 }
-
-// MARK: - Error Types
-
-/// Errors that can occur during plan generation.
-enum PlanGenerationError: LocalizedError {
-    case serverError(String)
-    case networkError(String)
-    case unknown(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .serverError(let message):
-            return message
-        case .networkError(let message):
-            return message
-        case .unknown(let message):
-            return message
-        }
-    }
-}
-

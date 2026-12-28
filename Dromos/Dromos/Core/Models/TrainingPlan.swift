@@ -119,6 +119,7 @@ struct PlanSession: Codable, Identifiable {
     var orderInDay: Int
     let feedback: String?
     let matchedActivityId: UUID?
+    let matchedWorkoutId: UUID?
     let structure: SessionStructure?
 
     // MARK: - Computed Properties
@@ -208,6 +209,7 @@ struct PlanSession: Codable, Identifiable {
         orderInDay: Int,
         feedback: String?,
         matchedActivityId: UUID?,
+        matchedWorkoutId: UUID? = nil,
         structure: SessionStructure? = nil
     ) {
         self.id = id
@@ -222,6 +224,7 @@ struct PlanSession: Codable, Identifiable {
         self.orderInDay = orderInDay
         self.feedback = feedback
         self.matchedActivityId = matchedActivityId
+        self.matchedWorkoutId = matchedWorkoutId
         self.structure = structure
     }
 }
@@ -252,6 +255,7 @@ struct PlanWeek: Codable, Identifiable {
     var startDateAsDate: Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.date(from: startDate)
     }
 
@@ -310,6 +314,7 @@ struct TrainingPlan: Codable, Identifiable {
     var startDateAsDate: Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.date(from: startDate)
     }
 
@@ -318,6 +323,7 @@ struct TrainingPlan: Codable, Identifiable {
         guard let raceDate = raceDate else { return nil }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.date(from: raceDate)
     }
 
@@ -336,7 +342,8 @@ struct TrainingPlan: Codable, Identifiable {
 
         // Find week containing today
         for (index, week) in planWeeks.enumerated() {
-            guard let weekStart = week.startDateAsDate else { continue }
+            guard let anchor = week.startDateAsDate else { continue }
+            let weekStart = Weekday.monday.date(relativeTo: anchor)
             let nextWeekStart = calendar.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
 
             if today >= weekStart && today < nextWeekStart {

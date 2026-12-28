@@ -3,24 +3,24 @@
 //  Dromos
 //
 //  Created by Mamma Aiuto Gang on 14/06/2026.
-//  DRO-307: card for Strava activities with no backing PlanSession.
+//  DRO-307: card for HealthKit activities with no backing PlanSession.
 //
 
 import SwiftUI
 
-/// Today tab — card for a completed Strava activity that has no matching `PlanSession`.
+/// Today tab — card for a completed HealthKit activity that has no matching `PlanSession`.
 ///
 /// Composes:
 /// - `UnscheduledTag` (or `SessionSequenceBadge` on multi-session days) at the top.
 /// - A title row: sport icon + `activity.displayName` + compact moving-time duration.
 /// - `ActualMetricsView` — sport-adaptive metric grid, hides nil cells.
 /// - Optional `CompletedSegmentGraphView` when ≥ 2 laps are available (fetched asynchronously).
-/// - Optional `StravaRouteMapView` with a distance/elevation overlay when `summaryPolyline != nil`.
+/// - Optional `WorkoutRouteMapView` with a distance/elevation overlay when `summaryPolyline != nil`.
 ///
 /// No `CoachFeedbackBlock`, no planned-workout disclosure, no `PlanSession` references.
 /// Degrades gracefully for manual entries (no polyline, no laps) — tag + title + metrics only.
 struct UnscheduledActivityCard: View {
-    let activity: StravaActivity
+    let activity: WorkoutActivity
     let ftp: Int?
     let vma: Double?
     let css: Int?
@@ -29,12 +29,12 @@ struct UnscheduledActivityCard: View {
     /// position within a multi-activity day (mirrors `TodayCompletedCard` behavior).
     let sequenceContext: (index: Int, total: Int)?
 
-    /// Strava lap data for the activity, fetched asynchronously via `.task(id: activity.id)`.
-    /// Empty until the fetch resolves; empty on error — StravaService swallows errors defensively.
-    @State private var laps: [StravaLap] = []
+    /// HealthKit lap data for the activity, fetched asynchronously via `.task(id: activity.id)`.
+    /// Empty until the fetch resolves; empty on error — ActivityRepository swallows errors defensively.
+    @State private var laps: [WorkoutLap] = []
 
     /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
-    @StateObject private var stravaService = StravaService()
+    @StateObject private var repository = ActivityRepository()
 
     // MARK: - Derived
 
@@ -52,7 +52,7 @@ struct UnscheduledActivityCard: View {
 
             HStack(spacing: 8) {
                 Image(systemName: activity.sportIcon)
-                Text("\(activity.displayName) - \(ActivityFormatters.formatDuration(seconds: activity.movingTime))")
+                Text("\(activity.displayName) - \(ActivityFormatters.formatDuration(seconds: activity.durationSeconds))")
             }
             .font(.title2)
             .fontWeight(.bold)
@@ -74,7 +74,7 @@ struct UnscheduledActivityCard: View {
                 )
             }
 
-            if let polyline = activity.summaryPolyline, !polyline.isEmpty {
+            if let polyline = activity.routePolyline, !polyline.isEmpty {
                 mapBlock(polyline: polyline)
             }
         }
@@ -87,7 +87,7 @@ struct UnscheduledActivityCard: View {
         // Re-fires whenever the activity changes (e.g. day swipe updates the card).
         // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
         .task(id: activity.id) {
-            laps = await stravaService.fetchLaps(activityId: activity.id)
+            laps = await repository.fetchLaps(activityId: activity.id)
         }
     }
 
@@ -114,7 +114,7 @@ struct UnscheduledActivityCard: View {
     /// + total elevation gain. Mirrors the layout used by `TodayCompletedCard.mapBlock`.
     private func mapBlock(polyline: String) -> some View {
         ZStack(alignment: .bottomLeading) {
-            StravaRouteMapView(encodedPolyline: polyline)
+            WorkoutRouteMapView(encodedPolyline: polyline)
             mapOverlay
                 .padding(8)
         }
@@ -122,9 +122,9 @@ struct UnscheduledActivityCard: View {
 
     @ViewBuilder
     private var mapOverlay: some View {
-        let distance = activity.distance.map { ActivityFormatters.formatDistance(meters: $0) } ?? "—"
+        let distance = activity.distanceMeters.map { ActivityFormatters.formatDistance(meters: $0) } ?? "—"
         let elevationText: String? = {
-            guard let elev = activity.totalElevationGain, elev > 0 else { return nil }
+            guard let elev = activity.elevationGainMeters, elev > 0 else { return nil }
             return "+\(Int(elev.rounded()))m"
         }()
         let parts = [distance, elevationText].compactMap { $0 }.filter { $0 != "—" }
@@ -157,31 +157,21 @@ private func makeUnscheduledActivity(
     averageSpeed: Double? = 3.36,
     averageHeartrate: Double? = 162,
     isManual: Bool = false
-) -> StravaActivity {
-    StravaActivity(
+) -> WorkoutActivity {
+    WorkoutActivity(
         id: UUID(),
         userId: UUID(),
-        stravaActivityId: 99001,
-        sportType: sport.capitalized,
-        normalizedSport: sport.lowercased(),
-        name: isManual ? nil : "Morning \(sport.capitalized)",
-        startDate: Date(),
-        startDateLocal: Date(),
-        elapsedTime: 3600,
-        movingTime: 3240,
-        distance: distance,
-        totalElevationGain: elevationGain,
-        averageSpeed: averageSpeed,
-        averageHeartrate: averageHeartrate,
-        averageWatts: nil,
-        isManual: isManual,
-        summaryPolyline: polyline,
-        createdAt: Date()
+        externalId: UUID().uuidString,
+        activityType: sport, normalizedSport: sport, name: isManual ? nil : "Morning \(sport.capitalized)",
+        startDate: Date(), endDate: Date(), startDateLocal: "2026-03-10T09:00:00",
+        durationSeconds: 3240, elapsedSeconds: 3600, distanceMeters: distance,
+        averageHeartrate: averageHeartrate, averageSpeed: averageSpeed,
+        elevationGainMeters: elevationGain, routePolyline: polyline
     )
 }
 
 /// (a) GPS outdoor run — full card: UnscheduledTag + title + metrics + segment graph + map.
-/// Laps are stubbed externally; in real use they arrive asynchronously from StravaService.
+/// Laps are stubbed externally; in real use they arrive asynchronously from ActivityRepository.
 #Preview("Unscheduled — GPS run (full card)") {
     ScrollView {
         UnscheduledActivityCard(

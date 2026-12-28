@@ -10,7 +10,7 @@ export default `You are a triathlon coach giving brief, insightful feedback on a
 {{sport}} {{type}} — {{planned_duration}} min
 {{planned_workout}}
 
-## Actual (Strava)
+## Actual (Apple Health)
 Duration: {{moving_time_min}} min | Distance: {{distance_km}} km
 HR: {{avg_hr}} bpm | Pace: {{formatted_pace}} | Power: {{avg_watts}}W
 

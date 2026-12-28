@@ -27,6 +27,8 @@ struct SessionCardView: View {
 
     /// Controls whether coach feedback text is fully expanded (default: collapsed to 2 lines).
     @State private var showFeedback = false
+    @State private var laps: [WorkoutLap] = []
+    @StateObject private var repository = ActivityRepository()
 
     /// Shared workout library service for segment operations
     private let workoutLibrary = WorkoutLibraryService.shared
@@ -106,20 +108,30 @@ struct SessionCardView: View {
             }
             
             if case .completed(let activity) = completionStatus {
-                // COMPLETED LAYOUT: actual Strava data is primary content, planned workout is collapsible.
+                // COMPLETED LAYOUT: actual HealthKit data is primary content, planned workout is collapsible.
 
                 Divider()
 
                 // Actual metrics always visible for completed sessions
                 ActualMetricsView(activity: activity)
+                    .task(id: activity.id) {
+                        laps = []
+                        let result = await repository.fetchLaps(activityId: activity.id)
+                        if !Task.isCancelled { laps = result }
+                    }
+
+                if laps.count >= 2 {
+                    CompletedSegmentGraphView(laps: laps, sport: session.sport, vma: vma,
+                                              ftp: ftp, css: css, maxHr: maxHr)
+                }
 
                 // GPS map when a non-empty encoded polyline is available
-                if let polyline = activity.summaryPolyline, !polyline.isEmpty {
-                    StravaRouteMapView(encodedPolyline: polyline)
+                if let polyline = activity.routePolyline, !polyline.isEmpty {
+                    WorkoutRouteMapView(encodedPolyline: polyline)
                 }
 
                 // Coach feedback — always visible when present, truncated to 2 lines by default
-                if let feedback = session.feedback {
+                if session.matchedWorkoutId == activity.id, let feedback = session.feedback {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) {
                             Image(systemName: "message.fill")

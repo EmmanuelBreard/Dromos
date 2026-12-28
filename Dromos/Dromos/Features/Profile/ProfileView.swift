@@ -5,7 +5,6 @@
 //  Created by Emmanuel Breard on 25/01/2026.
 //
 
-import AuthenticationServices
 import SwiftUI
 
 /// User profile view displaying and editing user information in 4 organized sections.
@@ -14,11 +13,11 @@ import SwiftUI
 /// 1. Goals - Race objectives and targets
 /// 2. Metrics - Performance metrics (VMA, CSS, FTP, experience)
 /// 3. Settings - Personal information (name, email)
-/// 4. Strava - OAuth connection status and sync controls
+/// 4. Apple Health permissions and sync
 struct ProfileView: View {
     @ObservedObject var authService: AuthService
     @ObservedObject var profileService: ProfileService
-    @ObservedObject var stravaService: StravaService
+    @ObservedObject var health: HealthKitService
 
     /// Local copy of user for immediate UI updates during editing.
     /// Separate from profileService.user to avoid race conditions during save.
@@ -29,12 +28,8 @@ struct ProfileView: View {
     @State private var errorMessage = ""
     @State private var showValidationError = false
     @State private var validationMessage = ""
-    @State private var showDisconnectAlert = false
     /// Controls presentation of the pace calculator bottom drawer.
     @State private var showPaceCalculator = false
-
-    /// Provides the key UIWindow for ASWebAuthenticationSession presentation.
-    private let authSessionContext = WebAuthPresentationContext()
 
     // MARK: - Edit State
 
@@ -111,8 +106,7 @@ struct ProfileView: View {
                             }
                         }
 
-                        // SECTION 4: STRAVA
-                        stravaSection
+                        healthSection
 
                         // Sign Out section
                         Section {
@@ -196,116 +190,40 @@ struct ProfileView: View {
         } message: {
             Text("This will permanently delete your account and all data. This cannot be undone.")
         }
-        .onChange(of: stravaService.isConnecting) { oldValue, newValue in
-            // OAuth completed: isConnecting transitioned true → false
-            if oldValue && !newValue && stravaService.errorMessage == nil {
-                Task {
-                    if let userId = authService.currentUserId {
-                        do {
-                            user = try await profileService.fetchProfile(userId: userId)
-                        } catch {
-                            errorMessage = mapSaveError(error)
-                            showError = true
-                        }
-                    }
-                    // Trigger first sync to pull activities after connecting
-                    if profileService.user?.isStravaConnected == true {
-                        await stravaService.syncActivities()
-                    }
-                }
-            }
-        }
-        .alert("Disconnect Strava?", isPresented: $showDisconnectAlert) {
-            Button("Cancel", role: .cancel) {}
-            Button("Disconnect", role: .destructive) {
-                Task {
-                    await stravaService.disconnect()
-                    // Refresh profile so isStravaConnected reflects the cleared stravaAthleteId
-                    if let userId = authService.currentUserId {
-                        do {
-                            user = try await profileService.fetchProfile(userId: userId)
-                        } catch {
-                            errorMessage = mapSaveError(error)
-                            showError = true
-                        }
-                    }
-                }
-            }
-        } message: {
-            Text("Your Strava account will be unlinked and activity sync will stop.")
+        .onChange(of: profileService.user) { _, profile in
+            if !isEditing { user = profile }
         }
     }
 
-    // MARK: - Strava Section
-
-    /// Strava integration section — shows connect button or connected status depending on state.
-    @ViewBuilder
-    private var stravaSection: some View {
-        if profileService.user?.isStravaConnected == true {
-            Section {
-                HStack {
-                    Image("StravaLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 20, height: 20)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    if let result = stravaService.lastSyncResult {
-                        Text("Connected (\(result.totalActivities) activities)")
+    private var healthSection: some View {
+        Section("Apple Health") {
+            if let id = authService.currentUserId {
+                if health.isConnected(id) {
+                    if health.isSyncing {
+                        ProgressView("Syncing workouts")
+                    } else if health.hasWorkouts == false {
+                        Text("No workouts found. Check Health access.")
                     } else {
-                        Text("Connected")
+                        Label("Workout sync enabled", systemImage: "heart.fill")
                     }
-                    Spacer()
-                    if stravaService.isSyncing {
-                        ProgressView()
-                    }
-                }
-
-                Button(role: .destructive) {
-                    showDisconnectAlert = true
-                } label: {
-                    HStack {
-                        Image(systemName: "xmark.circle")
-                        Text("Disconnect Strava")
-                    }
-                }
-            } header: {
-                Text("Strava")
-            }
-        } else {
-            Section {
-                Image("StravaConnectButton")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: 48)
-                    .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if !stravaService.isConnecting {
-                            stravaService.startOAuth(from: authSessionContext)
+                    Text("Manage read access in Health under your profile, Apps and Services, Dromos.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if let url = URL(string: "app-settings:") { Link("Open Settings", destination: url) }
+                } else {
+                    Text("Sync workouts and routes to Supabase. OpenAI uses workout metrics and splits for coaching.")
+                        .font(.footnote)
+                    Button("Connect Apple Health") {
+                        Task {
+                            if await health.requestAccess(userId: id) {
+                                try? await profileService.saveHealthPreferences(userId: id, connected: true)
+                                await health.sync(userId: id)
+                            }
                         }
                     }
-                    .opacity(stravaService.isConnecting ? 0.5 : 1.0)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-
-                if stravaService.isConnecting {
-                    HStack {
-                        ProgressView()
-                            .padding(.trailing, 4)
-                        Text("Connecting…")
-                            .foregroundStyle(.secondary)
-                    }
-                    .listRowBackground(Color.clear)
                 }
-
-                if let error = stravaService.errorMessage {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .listRowBackground(Color.clear)
+                if let message = health.errorMessage ?? profileService.errorMessage {
+                    Text(message).font(.footnote)
                 }
-            } header: {
-                Text("Strava")
             }
         }
     }
@@ -783,6 +701,6 @@ struct ProfileView: View {
     ProfileView(
         authService: AuthService(),
         profileService: ProfileService(),
-        stravaService: StravaService()
+        health: HealthKitService()
     )
 }

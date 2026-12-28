@@ -9,9 +9,11 @@ import Foundation
 
 // MARK: - Race Objective Enum
 
-/// Represents the triathlon race distance objective. Currently supports Olympic and Ironman 70.3.
+/// Represents the triathlon race distance objective.
 /// Maps directly to the CHECK constraint in the database.
 enum RaceObjective: String, Codable, CaseIterable {
+    case sprint = "Sprint"
+    case ironman = "Ironman"
     case olympic = "Olympic"
     case ironman703 = "Ironman 70.3"
 }
@@ -102,10 +104,8 @@ struct User: Codable, Identifiable, Equatable {
     /// Indicates whether the user has completed the onboarding flow
     var onboardingCompleted: Bool
 
-    // MARK: - Strava Integration
-
-    /// Strava athlete ID, present when the user has connected their Strava account
-    let stravaAthleteId: Int64?
+    var timezone: String?
+    var healthkitConnectedAt: Date?
 
     // MARK: - Timestamps
 
@@ -113,9 +113,6 @@ struct User: Codable, Identifiable, Equatable {
     let updatedAt: Date
 
     // MARK: - Computed Properties
-
-    /// Whether the user has a connected Strava account
-    var isStravaConnected: Bool { stravaAthleteId != nil }
 
     /// Formats the CSS pace as a string (e.g., "1:45" for 1 min 45 sec per 100m)
     /// Derives minutes:seconds from total seconds
@@ -147,10 +144,10 @@ extension User {
              vma, cssSecondsPer100m, ftp, experienceYears, currentWeeklyHours,
              swimDays, bikeDays, runDays, monDuration, tueDuration, wedDuration,
              thuDuration, friDuration, satDuration, sunDuration, maxHr, birthYear,
-             onboardingCompleted, stravaAthleteId, createdAt, updatedAt
+             onboardingCompleted, timezone, healthkitConnectedAt, createdAt, updatedAt
     }
 
-    /// Custom decoder so legacy `race_objective` raw values in the DB (e.g. "Sprint", "Ironman")
+    /// Custom decoder so legacy `race_objective` raw values in the DB
     /// degrade to `nil` instead of throwing `DecodingError.dataCorrupted` and locking the user
     /// out of the app. Declared in an extension to preserve the synthesized memberwise init
     /// used by tests.
@@ -181,7 +178,8 @@ extension User {
         self.maxHr = try c.decodeIfPresent(Int.self, forKey: .maxHr)
         self.birthYear = try c.decodeIfPresent(Int.self, forKey: .birthYear)
         self.onboardingCompleted = try c.decode(Bool.self, forKey: .onboardingCompleted)
-        self.stravaAthleteId = try c.decodeIfPresent(Int64.self, forKey: .stravaAthleteId)
+        self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        self.healthkitConnectedAt = try c.decodeIfPresent(Date.self, forKey: .healthkitConnectedAt)
         self.createdAt = try c.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }

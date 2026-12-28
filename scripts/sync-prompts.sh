@@ -30,6 +30,11 @@ for i in "${!SOURCES[@]}"; do
   SOURCE="${SOURCES[$i]}"
   TARGET="${TARGETS[$i]}"
 
+  # An optional function name limits writes to that function's prompts.
+  if [[ $# -gt 0 && "$TARGET" != "supabase/functions/$1/"* ]]; then
+    continue
+  fi
+
   if [[ ! -f "$SOURCE" ]]; then
     echo "ERROR: Source file $SOURCE not found"
     exit 1

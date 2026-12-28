@@ -29,6 +29,22 @@ struct ChatMessage: Codable, Identifiable {
     let createdAt: Date
 }
 
-// ChatResponse was removed in DRO-259.
-// The chat-adjust edge function now returns a Server-Sent Events stream;
-// ChatService consumes the stream directly and no longer decodes a JSON envelope.
+struct PlanProposal: Decodable, Identifiable {
+    struct Change: Decodable {
+        let before: String?
+        let after: String?
+    }
+
+    var id: UUID { proposalId }
+    let proposalId: UUID
+    let chatMessageId: UUID
+    let kind: String
+    let summary: String
+    let changes: [Change]
+    var status: String?
+    var resolvedAt: Date?
+}
+
+enum ProposalAction: String {
+    case apply, dismiss, undo
+}

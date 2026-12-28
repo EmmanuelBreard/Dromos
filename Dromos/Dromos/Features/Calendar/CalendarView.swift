@@ -10,16 +10,16 @@ import SwiftUI
 /// Calendar tab view displaying a single week's training sessions.
 /// Navigation between weeks via chevron buttons or horizontal swipe (paged TabView).
 /// Shares plan data with the rest of the app via the passed PlanService.
-/// Receives stravaService to fetch activities and compute per-session completion status.
+/// Receives repository to fetch activities and compute per-session completion status.
 struct CalendarView: View {
     @ObservedObject var authService: AuthService
     @ObservedObject var planService: PlanService
     /// Shared profile service — provides athlete metrics (FTP, VMA, CSS) for session card details.
     @ObservedObject var profileService: ProfileService
-    /// Strava service used to fetch activities for the displayed week and compute completion status.
-    @ObservedObject var stravaService: StravaService
+    /// HealthKit service used to fetch activities for the displayed week and compute completion status.
+    @ObservedObject var repository: ActivityRepository
     /// Toggled by `MainTabView` each time the Calendar tab is re-selected.
-    /// Triggers a cache purge for the current week + snap-back to current week + Strava completion refetch.
+    /// Triggers a cache purge for the current week + snap-back to current week + HealthKit completion refetch.
     /// Using @Binding ensures the change propagates via Combine even when the tab is inactive.
     @Binding var calendarReset: Bool
 
@@ -45,15 +45,15 @@ struct CalendarView: View {
     @State private var isEditMode: Bool = false
 
     /// Per-week completion status cache. Key = week index, value = session-UUID → status map.
-    /// Populated by `loadIfNeeded(weekIndex:plan:)`. Purged on Strava sync completion.
+    /// Populated by `loadIfNeeded(weekIndex:plan:)`. Purged on HealthKit sync completion.
     @State private var completionCacheByWeek: [Int: [UUID: SessionCompletionStatus]] = [:]
 
     /// Per-week unscheduled activities cache. Key = week index, value = startOfDay → activities map.
     /// Always populated in lockstep with `completionCacheByWeek` — both are set in the same
     /// `loadIfNeeded` pass and purged together so they never diverge.
-    @State private var unscheduledCacheByWeek: [Int: [Date: [StravaActivity]]] = [:]
+    @State private var unscheduledCacheByWeek: [Int: [Date: [WorkoutActivity]]] = [:]
 
-    /// Set of week indices whose Strava fetch is currently in flight (drives skeleton).
+    /// Set of week indices whose HealthKit fetch is currently in flight (drives skeleton).
     @State private var loadingWeeks: Set<Int> = []
 
     /// Guards the one-time initialisation of `currentWeekIndex` to avoid re-running on every appear.
@@ -73,6 +73,11 @@ struct CalendarView: View {
                 } else {
                     emptyStateView
                 }
+            }
+            .onChange(of: planService.trainingPlan?.id) { _, _ in
+                currentWeekIndex = planService.trainingPlan?.currentWeekIndex() ?? 0
+                didInitializeWeekIndex = false
+                isEditMode = false
             }
             .navigationTitle("Plan")
             .navigationBarTitleDisplayMode(.inline)
@@ -162,7 +167,6 @@ struct CalendarView: View {
                 currentWeekIndex = plan.currentWeekIndex()
                 didInitializeWeekIndex = true
             }
-            await loadIfNeeded(weekIndex: currentWeekIndex, plan: plan)
         }
         .onChange(of: currentWeekIndex) { _, newIdx in
             Task {
@@ -195,16 +199,11 @@ struct CalendarView: View {
                 }
             }
         }
-        .onChange(of: stravaService.isSyncing) { oldValue, newValue in
-            // Re-run matching after a Strava sync completes so newly synced activities are reflected.
-            // Both caches are always cleared together so they never diverge.
-            if oldValue && !newValue {
-                completionCacheByWeek.removeAll()
-                unscheduledCacheByWeek.removeAll()
-                Task {
-                    await loadIfNeeded(weekIndex: currentWeekIndex, plan: plan)
-                }
-            }
+        .task(id: [repository.revision, planService.revision]) {
+            loadingWeeks.removeAll()
+            completionCacheByWeek.removeAll()
+            unscheduledCacheByWeek.removeAll()
+            await loadIfNeeded(weekIndex: currentWeekIndex, plan: plan)
         }
     }
 
@@ -234,13 +233,13 @@ struct CalendarView: View {
 
     /// A day section with header, session cards, and optional race day indicator.
     /// In edit mode, each session card shows up/down arrows to move between days.
-    /// SessionCardView is skeleton-redacted while the week's Strava fetch is in flight.
+    /// SessionCardView is skeleton-redacted while the week's HealthKit fetch is in flight.
     ///
-    /// Unscheduled activities (Strava activities with no matching planned session) are
+    /// Unscheduled activities (HealthKit activities with no matching planned session) are
     /// rendered **after** the planned-session loop using `UnscheduledActivityCard`. They are:
     /// - Hidden on race days (seeded race session OR static race-date fallback).
     /// - Shown on rest days below `RestDayCardView` — the rest branch does not early-return.
-    /// - Never attached to edit-mode move arrows (they are `StravaActivity`, not `PlanSession`).
+    /// - Never attached to edit-mode move arrows (they are `WorkoutActivity`, not `PlanSession`).
     private func daySectionView(dayInfo: DayInfo, plan: TrainingPlan, weekIndex: Int) -> some View {
         let week = plan.planWeeks[weekIndex]
         let days = plan.daysForWeek(week)
@@ -254,14 +253,11 @@ struct CalendarView: View {
             return calendar.isDate(dayInfo.date, inSameDayAs: raceDate)
                 && !hasRaceSession
         }()
-        let isRaceDay = hasRaceSession || isStaticRaceDay
 
         // Resolve this day's unscheduled activities from the week cache.
         // Key is `startOfDay(dayInfo.date)` — mirrors the grouping used in `matchWithUnscheduled`.
         let dayStart = calendar.startOfDay(for: dayInfo.date)
-        let unscheduledActivities: [StravaActivity] = isRaceDay
-            ? []  // Always hide unscheduled cards on race days — race takeover owns the day.
-            : (unscheduledCacheByWeek[weekIndex] ?? [:])[dayStart] ?? []
+        let unscheduledActivities: [WorkoutActivity] = (unscheduledCacheByWeek[weekIndex] ?? [:])[dayStart] ?? []
 
         return VStack(alignment: .leading, spacing: 12) {
             // Day header with relative label + full date (never redacted)
@@ -299,7 +295,7 @@ struct CalendarView: View {
                                 maxHr: profileService.user?.maxHr,
                                 completionStatus: status
                             )
-                            // Skeleton while Strava fetch is in flight (Strava-connected users only).
+                            // Skeleton while HealthKit fetch is in flight (HealthKit-connected users only).
                             .redacted(reason: loadingWeeks.contains(weekIndex) ? .placeholder : [])
 
                             // Edit mode: hide move arrows for completed sessions (cannot be rescheduled).
@@ -349,8 +345,7 @@ struct CalendarView: View {
             // MARK: Unscheduled activity cards
             // Rendered after all planned sessions (and the rest-day card if applicable).
             // Structurally outside the session ForEach so edit-mode move arrows never attach.
-            // Skipped entirely on race days (both seeded race session and static race-date fallback).
-            // Applied skeleton redaction while the week's Strava fetch is in flight.
+            // Applied skeleton redaction while the week's HealthKit fetch is in flight.
             ForEach(unscheduledActivities, id: \.id) { activity in
                 UnscheduledActivityCard(
                     activity: activity,
@@ -360,7 +355,7 @@ struct CalendarView: View {
                     maxHr: profileService.user?.maxHr,
                     sequenceContext: nil
                 )
-                // Skeleton while Strava fetch is in flight (mirrors planned-session treatment).
+                // Skeleton while HealthKit fetch is in flight (mirrors planned-session treatment).
                 .redacted(reason: loadingWeeks.contains(weekIndex) ? .placeholder : [])
                 // Distinct visual treatment: dashed accent border signals "outside the plan".
                 // Placed as an overlay so it sits outside the card's own background clip,
@@ -391,7 +386,7 @@ struct CalendarView: View {
             Text("No Training Plan")
                 .font(.title2)
                 .fontWeight(.bold)
-            Text("Your training plan will appear here once generated.")
+            Text("Ask the Coach for a plan. Apply it in chat to see it here.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -488,7 +483,7 @@ struct CalendarView: View {
 
     // MARK: - Completion Status
 
-    /// Returns true when the session has a confirmed Strava match.
+    /// Returns true when the session has a confirmed HealthKit match.
     /// Reads from the currently displayed week's cache.
     /// Used to suppress edit-mode move arrows on completed sessions.
     private func isCompleted(_ sessionId: UUID) -> Bool {
@@ -496,9 +491,8 @@ struct CalendarView: View {
         return false
     }
 
-    /// Fetches Strava activities for the given week and populates the per-week cache.
+    /// Fetches HealthKit activities for the given week and populates the per-week cache.
     ///
-    /// - Skips if Strava is not connected (user remains on `.planned`).
     /// - Skips if **both** caches already have an entry for this week (instant backtrack).
     ///   The guard checks `completionCacheByWeek` (the primary cache); since both caches are
     ///   always written together, this is sufficient — they will never diverge.
@@ -508,22 +502,28 @@ struct CalendarView: View {
     /// both `completionCacheByWeek[weekIndex]` (session statuses) and
     /// `unscheduledCacheByWeek[weekIndex]` (leftover activities by calendar day).
     private func loadIfNeeded(weekIndex: Int, plan: TrainingPlan) async {
-        guard profileService.user?.isStravaConnected == true else { return }
+        guard plan.planWeeks.indices.contains(weekIndex) else { return }
         guard completionCacheByWeek[weekIndex] == nil else { return }
         guard !loadingWeeks.contains(weekIndex) else { return }
 
+        let planRevision = planService.revision
+        let workoutRevision = repository.revision
         loadingWeeks.insert(weekIndex)
-        defer { loadingWeeks.remove(weekIndex) }
+        defer {
+            if planRevision == planService.revision && workoutRevision == repository.revision {
+                loadingWeeks.remove(weekIndex)
+            }
+        }
 
         let week = plan.planWeeks[weekIndex]
         let days = plan.daysForWeek(week)
         let dates = days.map(\.date)
         guard let from = dates.min(), let to = dates.max() else { return }
 
-        // Pad ±1 day to handle UTC vs local timezone edge cases at date boundaries.
-        let paddedFrom = calendar.date(byAdding: .day, value: -1, to: from) ?? from
         let paddedTo   = calendar.date(byAdding: .day, value:  1, to: to) ?? to
-        let activities = await stravaService.fetchActivities(from: paddedFrom, to: paddedTo)
+        let activities = await repository.fetchActivities(from: from, to: paddedTo)
+
+        guard !Task.isCancelled, planRevision == planService.revision, workoutRevision == repository.revision else { return }
 
         // Build (session, resolvedDate) tuples for this week's sessions only.
         var sessionTuples: [(session: PlanSession, date: Date)] = []
@@ -608,7 +608,7 @@ struct CalendarView: View {
         authService: AuthService(),
         planService: PlanService(),
         profileService: ProfileService(),
-        stravaService: StravaService(),
+        repository: ActivityRepository(),
         calendarReset: .constant(false)
     )
 }

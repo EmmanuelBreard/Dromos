@@ -64,7 +64,7 @@ enum ActivityFormatters {
     /// without a decimal — so `970 m` becomes `"1 km"` and `1 050 m` becomes `"1 km"`.
     ///
     /// - Parameter meters: Distance in metres. Pass non-negative; behaviour for
-    ///   negatives is undefined (Strava activities cannot have negative distance).
+    ///   negatives is undefined (HealthKit activities cannot have negative distance).
     ///   A `0` input returns `"0 km"` — callers should guard before calling if they
     ///   want the cell hidden entirely.
     /// - Returns: Formatted distance string, e.g. `"10.5 km"` or `"42 km"`.

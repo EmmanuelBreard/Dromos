@@ -13,9 +13,7 @@
 			</array>
 		</dict>
 	</array>
-	<key>LSApplicationQueriesSchemes</key>
-	<array>
-		<string>strava</string>
-	</array>
+	<key>NSHealthShareUsageDescription</key>
+	<string>Dromos reads workouts, routes and fitness metrics to show your training, match planned sessions and provide AI coaching and feedback.</string>
 </dict>
 </plist>

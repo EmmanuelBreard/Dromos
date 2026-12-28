@@ -1,55 +1,19 @@
-//
-//  SessionMatcherTests.swift
-//  DromosTests
-//
-//  Unit tests for SessionMatcher.matchWithUnscheduled (DRO-306 / DRO-305 Phase 1).
-//
-//  Covers:
-//  - A manual entry (isManual=true) surfaces as unscheduled even though it was never a candidate.
-//  - An activity matched to a planned session is NOT in unscheduledByDay.
-//  - Two activities of different sports on the same day are both present and grouped correctly.
-//  - An activity whose normalizedSport is nil is excluded from unscheduledByDay.
-//  - An activity whose normalizedSport is outside swim/bike/run is excluded.
-//  - Existing match() wrapper compiles and returns identical statuses (back-compat guard).
-//
-
+// SessionMatcherTests.swift
 import XCTest
 @testable import Dromos
 
-// MARK: - Test Fixture Helpers
-
-/// Builds a minimal `StravaActivity` for testing.
-/// Only fields exercised by the matcher need real values; the rest use safe defaults.
 private func makeActivity(
-    stravaId: Int64,
-    sport: String?,
-    startDateLocal: Date,
-    movingTime: Int = 3600,
-    isManual: Bool = false
-) -> StravaActivity {
-    StravaActivity(
-        id: UUID(),
-        userId: UUID(),
-        stravaActivityId: stravaId,
-        sportType: sport ?? "Run",
-        normalizedSport: sport,
-        name: nil,
-        startDate: startDateLocal,
-        startDateLocal: startDateLocal,
-        elapsedTime: movingTime,
-        movingTime: movingTime,
-        distance: nil,
-        totalElevationGain: nil,
-        averageSpeed: nil,
-        averageHeartrate: nil,
-        averageWatts: nil,
-        isManual: isManual,
-        summaryPolyline: nil,
-        createdAt: startDateLocal
+    externalId: Int, sport: String?, startDateLocal: Date, movingTime: Int = 3600
+) -> WorkoutActivity {
+    let local = ISO8601DateFormatter()
+    local.timeZone = .current
+    return WorkoutActivity(
+        id: UUID(), userId: UUID(), externalId: String(externalId), activityType: sport ?? "Activity",
+        normalizedSport: sport, startDate: startDateLocal, endDate: startDateLocal,
+        startDateLocal: local.string(from: startDateLocal), durationSeconds: movingTime, elapsedSeconds: movingTime
     )
 }
 
-/// Builds a minimal `PlanSession` for testing.
 private func makeSession(
     sport: String,
     day: String,
@@ -91,26 +55,21 @@ private func makeDate(year: Int, month: Int, day: Int) -> Date {
 
 final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
 
-    // MARK: Manual entry surfaces as unscheduled
-
-    /// A manual entry (isManual=true) is never a candidate for planned matching.
-    /// It must appear in `unscheduledByDay` because it is a tracked sport (run) and its
-    /// stravaActivityId is not in consumedIDs (it was never consumed).
-    func test_manualEntry_surfacesAsUnscheduled() {
+    func test_noPlan_surfacesAsUnscheduled() {
         let activityDate = makeDate(year: 2026, month: 3, day: 10)
-        let manual = makeActivity(stravaId: 1, sport: "run", startDateLocal: activityDate, isManual: true)
+        let activity = makeActivity(externalId: 1, sport: "run", startDateLocal: activityDate)
 
         // No planned sessions — nothing to consume anything.
         let result = SessionMatcher.matchWithUnscheduled(
             sessions: [],
-            activities: [manual],
+            activities: [activity],
             today: makeDate(year: 2026, month: 3, day: 11)
         )
 
         let dayKey = Calendar.current.startOfDay(for: activityDate)
-        XCTAssertNotNil(result.unscheduledByDay[dayKey], "Manual run should appear in unscheduledByDay")
+        XCTAssertNotNil(result.unscheduledByDay[dayKey], "Run should appear in unscheduledByDay")
         XCTAssertEqual(result.unscheduledByDay[dayKey]?.count, 1)
-        XCTAssertEqual(result.unscheduledByDay[dayKey]?.first?.stravaActivityId, 1)
+        XCTAssertEqual(result.unscheduledByDay[dayKey]?.first?.externalId, "1")
     }
 
     // MARK: Matched activity is NOT in unscheduled
@@ -121,7 +80,7 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
     func test_matchedActivity_notInUnscheduled() {
         let sessionDate = makeDate(year: 2026, month: 3, day: 10)
         let session = makeSession(sport: "run", day: "Tuesday", durationMinutes: 60)
-        let activity = makeActivity(stravaId: 42, sport: "run", startDateLocal: sessionDate, movingTime: 3600)
+        let activity = makeActivity(externalId: 42, sport: "run", startDateLocal: sessionDate, movingTime: 3600)
 
         let result = SessionMatcher.matchWithUnscheduled(
             sessions: [(session: session, date: sessionDate)],
@@ -131,7 +90,7 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
 
         // Verify the session was actually matched (so the consumed-ID path was exercised).
         if case .completed(let matched) = result.statuses[session.id] {
-            XCTAssertEqual(matched.stravaActivityId, 42)
+            XCTAssertEqual(matched.externalId, "42")
         } else {
             XCTFail("Session should be .completed — test precondition failed")
         }
@@ -140,7 +99,7 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
         let dayKey = Calendar.current.startOfDay(for: sessionDate)
         let unscheduled = result.unscheduledByDay[dayKey] ?? []
         XCTAssertFalse(
-            unscheduled.contains(where: { $0.stravaActivityId == 42 }),
+            unscheduled.contains(where: { $0.externalId == "42" }),
             "Consumed activity must not appear in unscheduledByDay"
         )
     }
@@ -151,11 +110,11 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
     /// appear in `unscheduledByDay` under the same day key.
     func test_twoDifferentSports_sameDay_groupedUnderSameDayKey() {
         let activityDate = makeDate(year: 2026, month: 3, day: 15)
-        let swim = makeActivity(stravaId: 100, sport: "swim", startDateLocal: activityDate)
+        let swim = makeActivity(externalId: 100, sport: "swim", startDateLocal: activityDate)
         // Give the bike a slightly later time on the same day (1 hour later) to confirm
         // grouping is purely calendar-day based, not timestamp-equality based.
         let bikeDate = Calendar.current.date(byAdding: .hour, value: 5, to: activityDate)!
-        let bike = makeActivity(stravaId: 101, sport: "bike", startDateLocal: bikeDate)
+        let bike = makeActivity(externalId: 101, sport: "bike", startDateLocal: bikeDate)
 
         let result = SessionMatcher.matchWithUnscheduled(
             sessions: [],
@@ -168,19 +127,15 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
             XCTFail("Expected unscheduled activities on the day key \(dayKey)"); return
         }
         XCTAssertEqual(group.count, 2, "Both swim and bike should be grouped under the same day")
-        let ids = Set(group.map(\.stravaActivityId))
-        XCTAssertTrue(ids.contains(100), "Swim should be in the group")
-        XCTAssertTrue(ids.contains(101), "Bike should be in the group")
+        let ids = Set(group.map(\.externalId))
+        XCTAssertTrue(ids.contains("100"), "Swim should be in the group")
+        XCTAssertTrue(ids.contains("101"), "Bike should be in the group")
     }
 
-    // MARK: Activity with nil normalizedSport is excluded
 
-    /// An activity with `normalizedSport == nil` is excluded from unscheduledByDay.
-    /// The app only renders swim / bike / run activities so surfacing unknown sports would
-    /// produce cards with no meaningful data.
-    func test_nilNormalizedSport_excluded() {
+    func test_nilNormalizedSport_included() {
         let activityDate = makeDate(year: 2026, month: 3, day: 20)
-        let unknown = makeActivity(stravaId: 200, sport: nil, startDateLocal: activityDate)
+        let unknown = makeActivity(externalId: 200, sport: nil, startDateLocal: activityDate)
 
         let result = SessionMatcher.matchWithUnscheduled(
             sessions: [],
@@ -188,17 +143,14 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
             today: makeDate(year: 2026, month: 3, day: 21)
         )
 
-        XCTAssertTrue(result.unscheduledByDay.isEmpty, "Activity with nil sport must not appear in unscheduledByDay")
+        XCTAssertEqual(result.unscheduledByDay[activityDate]?.count, 1)
     }
 
-    // MARK: Activity outside swim/bike/run is excluded
 
-    /// An activity with a tracked-but-non-triathlon sport (e.g. "strength") is excluded.
-    /// The filter is strictly {"swim", "bike", "run"}.
-    func test_nonTriathlonSport_excluded() {
+    func test_nonTriathlonSport_included() {
         let activityDate = makeDate(year: 2026, month: 3, day: 22)
-        let strength = makeActivity(stravaId: 300, sport: "strength", startDateLocal: activityDate)
-        let yoga    = makeActivity(stravaId: 301, sport: "yoga",     startDateLocal: activityDate)
+        let strength = makeActivity(externalId: 300, sport: "strength", startDateLocal: activityDate)
+        let yoga    = makeActivity(externalId: 301, sport: "yoga",     startDateLocal: activityDate)
 
         let result = SessionMatcher.matchWithUnscheduled(
             sessions: [],
@@ -206,7 +158,7 @@ final class SessionMatcher_MatchWithUnscheduledTests: XCTestCase {
             today: makeDate(year: 2026, month: 3, day: 23)
         )
 
-        XCTAssertTrue(result.unscheduledByDay.isEmpty, "Strength and yoga must not appear in unscheduledByDay")
+        XCTAssertEqual(result.unscheduledByDay[activityDate]?.count, 2)
     }
 }
 
@@ -220,7 +172,7 @@ final class SessionMatcher_WrapperTests: XCTestCase {
     func test_matchWrapper_returnsSameStatusesAsFullResult() {
         let sessionDate = makeDate(year: 2026, month: 4, day: 1)
         let session = makeSession(sport: "bike", day: "Wednesday", durationMinutes: 90)
-        let activity = makeActivity(stravaId: 55, sport: "bike", startDateLocal: sessionDate, movingTime: 5400)
+        let activity = makeActivity(externalId: 55, sport: "bike", startDateLocal: sessionDate, movingTime: 5400)
         let today = makeDate(year: 2026, month: 4, day: 2)
 
         let legacyStatuses = SessionMatcher.match(
@@ -240,10 +192,10 @@ final class SessionMatcher_WrapperTests: XCTestCase {
             guard let fullStatus = fullResult.statuses[uuid] else {
                 XCTFail("UUID \(uuid) missing from fullResult.statuses"); continue
             }
-            // Compare the underlying stravaActivityId for .completed, or verify enum shape.
+            // Compare the underlying externalId for .completed, or verify enum shape.
             switch (legacyStatus, fullStatus) {
             case (.completed(let a1), .completed(let a2)):
-                XCTAssertEqual(a1.stravaActivityId, a2.stravaActivityId)
+                XCTAssertEqual(a1.externalId, a2.externalId)
             case (.missed, .missed), (.planned, .planned):
                 break // shapes match
             default:
@@ -253,86 +205,39 @@ final class SessionMatcher_WrapperTests: XCTestCase {
     }
 }
 
-// MARK: - StravaActivity Display Helpers Tests
 
-final class StravaActivity_DisplayHelpersTests: XCTestCase {
-
-    // MARK: sportIcon
-
-    func test_sportIcon_swim_returnsFigurePoolSwim() {
-        let a = makeActivity(stravaId: 1, sport: "swim", startDateLocal: Date())
-        XCTAssertEqual(a.sportIcon, "figure.pool.swim")
-    }
-
-    func test_sportIcon_bike_returnsBicycle() {
-        let a = makeActivity(stravaId: 2, sport: "bike", startDateLocal: Date())
-        XCTAssertEqual(a.sportIcon, "bicycle")
-    }
-
-    func test_sportIcon_run_returnsFigureRun() {
-        let a = makeActivity(stravaId: 3, sport: "run", startDateLocal: Date())
-        XCTAssertEqual(a.sportIcon, "figure.run")
-    }
-
-    func test_sportIcon_unknownSport_fallsBackToFigureRun() {
-        let a = makeActivity(stravaId: 4, sport: "yoga", startDateLocal: Date())
-        XCTAssertEqual(a.sportIcon, "figure.run")
-    }
-
-    func test_sportIcon_nilSport_fallsBackToFigureRun() {
-        let a = makeActivity(stravaId: 5, sport: nil, startDateLocal: Date())
-        XCTAssertEqual(a.sportIcon, "figure.run")
-    }
-
-    // MARK: displayName
-
-    func test_displayName_withName_returnsTrimmedVerbatim() {
-        // makeActivity sets name to nil, so build inline with a real name. The name must
-        // be returned VERBATIM (only trimmed) — not title-cased — to preserve acronyms.
-        let named = StravaActivity(
-            id: UUID(), userId: UUID(), stravaActivityId: 10,
-            sportType: "run", normalizedSport: "run",
-            name: "  VO2max intervals  ",
-            startDate: Date(), startDateLocal: Date(),
-            elapsedTime: 3600, movingTime: 3600,
-            distance: nil, totalElevationGain: nil,
-            averageSpeed: nil, averageHeartrate: nil, averageWatts: nil,
-            isManual: false, summaryPolyline: nil, createdAt: Date()
+final class WorkoutActivityTests: XCTestCase {
+    func testClosestDurationAndNoDuplicateCredit() {
+        let day = Date()
+        let run = makeSession(sport: "run", day: "Monday")
+        let long = makeActivity(externalId: 1, sport: "run", startDateLocal: day, movingTime: 5400)
+        let close = makeActivity(externalId: 2, sport: "run", startDateLocal: day, movingTime: 3500)
+        var hidden = makeActivity(externalId: 3, sport: "run", startDateLocal: day)
+        hidden.isDuplicate = true
+        var deleted = makeActivity(externalId: 4, sport: "run", startDateLocal: day)
+        deleted.isDeleted = true
+        let result = SessionMatcher.matchWithUnscheduled(
+            sessions: [(run, day)], activities: [long, close, close, deleted, hidden]
         )
-        XCTAssertEqual(named.displayName, "VO2max intervals")
+        guard case .completed(let match) = result.statuses[run.id] else { return XCTFail() }
+        XCTAssertEqual(match.id, close.id)
+        XCTAssertEqual(result.unscheduledByDay.values.flatMap { $0 }.map(\.id), [long.id])
     }
 
-    func test_displayName_nilName_swim_returnsSport() {
-        let a = makeActivity(stravaId: 11, sport: "swim", startDateLocal: Date())
-        XCTAssertEqual(a.displayName, "Swim")
+    func testStrengthNeverMatchesPlannedSession() {
+        let day = Date()
+        let session = makeSession(sport: "strength", day: "Monday")
+        let activity = makeActivity(externalId: 5, sport: "strength", startDateLocal: day)
+        let result = SessionMatcher.matchWithUnscheduled(sessions: [(session, day)], activities: [activity])
+        XCTAssertEqual(result.unscheduledByDay.count, 1)
+        XCTAssertEqual(activity.sportIcon, "figure.strengthtraining.traditional")
+        XCTAssertEqual(activity.displayName, "Strength")
     }
 
-    func test_displayName_nilName_bike_returnsSport() {
-        let a = makeActivity(stravaId: 12, sport: "bike", startDateLocal: Date())
-        XCTAssertEqual(a.displayName, "Bike")
-    }
-
-    func test_displayName_nilName_run_returnsSport() {
-        let a = makeActivity(stravaId: 13, sport: "run", startDateLocal: Date())
-        XCTAssertEqual(a.displayName, "Run")
-    }
-
-    func test_displayName_nilName_unknownSport_returnsActivity() {
-        let a = makeActivity(stravaId: 14, sport: nil, startDateLocal: Date())
-        XCTAssertEqual(a.displayName, "Activity")
-    }
-
-    func test_displayName_emptyName_fallsBackToSport() {
-        let emptyNamed = StravaActivity(
-            id: UUID(), userId: UUID(), stravaActivityId: 15,
-            sportType: "run", normalizedSport: "run",
-            name: "   ",   // whitespace only — should fall back
-            startDate: Date(), startDateLocal: Date(),
-            elapsedTime: 3600, movingTime: 3600,
-            distance: nil, totalElevationGain: nil,
-            averageSpeed: nil, averageHeartrate: nil, averageWatts: nil,
-            isManual: false, summaryPolyline: nil, createdAt: Date()
-        )
-        XCTAssertEqual(emptyNamed.displayName, "Run")
+    func testDisplayNamePreservesCaseAndTrimsWhitespace() {
+        var activity = makeActivity(externalId: 1, sport: "run", startDateLocal: Date())
+        XCTAssertEqual(activity.displayName, "Run")
+        activity.name = " VO2max 10K "
+        XCTAssertEqual(activity.displayName, "VO2max 10K")
     }
 }

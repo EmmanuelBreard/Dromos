@@ -37,7 +37,7 @@ enum LapIntensityCalculator {
     /// Computes a normalized intensity percentage (0–100) for each lap, sport-aware.
     ///
     /// - Parameters:
-    ///   - laps: Ordered array of `StravaLap` instances for a single activity.
+    ///   - laps: Ordered array of `WorkoutLap` instances for a single activity.
     ///   - sport: Sport string (e.g., `"run"`, `"bike"`, `"swim"`). Case-insensitive.
     ///   - vma: Athlete's VMA (km/h). Used for run reference normalization.
     ///   - ftp: Athlete's FTP (W). Used for bike-power reference normalization.
@@ -46,7 +46,7 @@ enum LapIntensityCalculator {
     /// - Returns: One element per input lap, same order. `nil` for a lap that cannot be
     ///   normalized (missing the metric required by its sport, e.g., a swim lap with no speed).
     static func intensities(
-        for laps: [StravaLap],
+        for laps: [WorkoutLap],
         sport: String,
         vma: Double?,
         ftp: Int?,
@@ -72,7 +72,7 @@ enum LapIntensityCalculator {
 
     /// Run: intensity based on speed relative to VMA (km/h).
     /// If VMA is not set, falls back to session-normalized speed.
-    private static func runIntensities(laps: [StravaLap], vma: Double?) -> [Int?] {
+    private static func runIntensities(laps: [WorkoutLap], vma: Double?) -> [Int?] {
         let speedsKmh: [Double?] = laps.map { lap in
             guard let speed = lap.averageSpeed else { return nil }
             return speed * 3.6
@@ -93,7 +93,7 @@ enum LapIntensityCalculator {
     /// Bike: prefer power-based normalization when all laps have valid watts.
     /// Per-activity rule: if any lap is missing watts or has watts == 0, the whole
     /// activity falls back to HR-based normalization.
-    private static func bikeIntensities(laps: [StravaLap], ftp: Int?, maxHr: Int?) -> [Int?] {
+    private static func bikeIntensities(laps: [WorkoutLap], ftp: Int?, maxHr: Int?) -> [Int?] {
         let usePower = laps.allSatisfy { ($0.averageWatts ?? 0) > 0 }
 
         if usePower {
@@ -129,7 +129,7 @@ enum LapIntensityCalculator {
     /// Swim: intensity based on seconds per 100 m relative to CSS.
     /// Faster speed (fewer seconds/100 m) = higher intensity.
     /// Laps with `averageSpeed == nil || averageSpeed <= 0` → nil.
-    private static func swimIntensities(laps: [StravaLap], css: Int?) -> [Int?] {
+    private static func swimIntensities(laps: [WorkoutLap], css: Int?) -> [Int?] {
         if let css = css {
             // CSS reference path: intensity % = (CSS / secondsPer100m) * 100
             // When secondsPer100m < CSS (swimmer is faster than CSS), result > 100 — intentional.

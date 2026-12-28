@@ -26,7 +26,7 @@ struct CoachFeedbackBlock: View {
 
     /// True while the post-session feedback edge function is expected to write a row
     /// (i.e., the activity has just been matched). Caller computes this — the block doesn't
-    /// know about Strava state.
+    /// know about HealthKit state.
     let isLoading: Bool
 
     /// Whether the feedback body is expanded beyond its 2-line clamp. Local state — resets
