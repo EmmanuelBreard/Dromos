@@ -3,6 +3,7 @@ import {
   astraCreatePlanFormat,
   astraModifyFormat,
   checkPreferredHardDays,
+  checkProgression,
   coachResponseFormat,
   expandCompactPlan,
   isPlanFinished,
@@ -15,6 +16,7 @@ import {
   responseFormat,
   sessionDate,
   validateProposal,
+  validateSessionStructure,
 } from "../plan-validation.ts";
 import { readModelStream } from "../../chat-adjust/stream.ts";
 import { materialize, type WorkoutTemplate } from "../materialize-structure.ts";
@@ -28,6 +30,9 @@ import {
   summarizeTemplate,
 } from "../planner-context.ts";
 import { workoutHistory } from "../workouts.ts";
+import { formatPlannedWorkout } from "../structure-summary.ts";
+import type { ProgressionMetrics, QualityWeek } from "../progression.ts";
+import { expandCustom, segmentSeconds } from "../custom-session.ts";
 import library from "../../../../ai/context/workout-library.json" with { type: "json" };
 
 const lib: Library = new Map();
@@ -155,10 +160,13 @@ Deno.test("create uses import materialization and rejects invalid library, date 
 });
 
 Deno.test("profile is an allowlist and null means unchanged", () => {
-  assert.deepEqual(profileUpdates({ mon_duration: 45, bike_days: ["Monday"], race_date: null }, today), {
-    mon_duration: 45,
-    bike_days: ["Monday"],
-  });
+  assert.deepEqual(
+    profileUpdates({ mon_duration: 45, bike_days: ["Monday"], race_date: null }, today),
+    {
+      mon_duration: 45,
+      bike_days: ["Monday"],
+    },
+  );
   for (
     const bad of [{ timezone: "a" }, { email: "a" }, { mon_duration: 1 }, { race_date: "2027-02-29" }, {
       swim_days: ["Sun"],
@@ -729,7 +737,10 @@ Deno.test("preferred days warn only on feasible misses in normal full weeks", ()
   assert.deepEqual(checkPreferredHardDays([full], preferred, availability), [1]);
   assert.deepEqual(checkPreferredHardDays([full], [], availability), []);
   assert.deepEqual(checkPreferredHardDays([full], preferred, { run_days: ["Friday"] }), []);
-  assert.deepEqual(checkPreferredHardDays([full], preferred, { ...availability, tue_duration: 60 }), []);
+  assert.deepEqual(
+    checkPreferredHardDays([full], preferred, { ...availability, tue_duration: 60 }),
+    [],
+  );
   assert.deepEqual(
     checkPreferredHardDays(
       [
@@ -845,4 +856,568 @@ Deno.test("workout history uses full local 7/28/90 day windows, Monday totals, w
       100: 200,
     },
   });
+});
+
+const athlete = { vma: 18, ftp: 250, css_seconds_per100m: 100 };
+const distanceReps = { r: 3, x: 2000, u: "m", q: "p228", g: 120 };
+const intervals = { s: "run", k: "I", m: 27, a: [distanceReps] };
+function customFixture(entries: unknown[], availability: Record<string, unknown> = athlete) {
+  const { compact, opts } = compactFixture(today, "2027-01-10");
+  const sessions = entries.map((entry) => ({ d: 1, b: false, n: null, ...entry as object }));
+  return expandCompactPlan({
+    ...compact,
+    weeks: [{ ...compact.weeks[0], sessions: [...sessions, ...compact.weeks[0].sessions] }],
+  }, { ...opts, availability });
+}
+function expanded(entry: unknown, profile?: Record<string, unknown>) {
+  return customFixture([entry], profile).payload.weeks![0].sessions[0];
+}
+
+Deno.test("Astra strict schemas have flat custom alternatives, Luna stays template-only", () => {
+  function verify(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    if ("type" in value && value.type === "object") {
+      const obj = value as { properties?: object; required?: string[]; additionalProperties?: boolean };
+      assert.equal(obj.additionalProperties, false);
+      assert.deepEqual(obj.required, Object.keys(obj.properties!));
+    }
+    for (const child of Object.values(value)) verify(child);
+  }
+  for (const format of [astraCreatePlanFormat, astraModifyFormat]) {
+    const schema = format.json_schema.schema;
+    verify(schema);
+    assert.doesNotMatch(JSON.stringify(schema), /\$ref|allOf|oneOf/);
+    assert.match(JSON.stringify(schema), /"q":/);
+  }
+  assert.doesNotMatch(JSON.stringify(lunaResponseFormat), /"custom"|"q":/);
+});
+
+Deno.test("custom run repeats produce stable IDs, exact recovery count and readable cards", () => {
+  const plan = customFixture([intervals]);
+  const s = plan.payload.weeks![0].sessions[0];
+  assert.match(s.template_id, /^CUSTOM_RUN_I_[a-f0-9]{8}$/);
+  assert(!lib.has(s.template_id));
+  assert.equal(s.template_id, expanded({ ...intervals, m: 30, n: "Run relaxed" }).template_id);
+  assert.notEqual(
+    s.template_id,
+    expanded({ ...intervals, a: [{ ...distanceReps, q: "p230" }] }).template_id,
+  );
+  assert.equal(s.type, "Intervals");
+  assert.equal(s.duration_minutes, 27);
+  assert.deepEqual(s.structure.segments, [{
+    label: "repeat",
+    repeats: 3,
+    recovery: { label: "recovery", duration_minutes: 2 },
+    segments: [{
+      label: "work",
+      distance_meters: 2000,
+      target: { type: "pace_per_km", value: "3:48" },
+    }],
+  }]);
+  assert.equal(segmentSeconds(s.structure.segments[0], "run", athlete), 1608);
+  assert.match(plan.changes[0].after!, /3×2 km @ 3:48\/km \(rec 2'\)/);
+  assert.match(
+    customFixture([{ ...intervals, n: "Keep it smooth" }]).changes[0].after!,
+    /Keep it smooth$/,
+  );
+});
+
+Deno.test("all compact targets expand to typed canonical values, including ranges and fractional minutes", () => {
+  for (
+    const [sport, q, target] of [
+      ["run", "v85-90", { type: "vma_pct", min: 85, max: 90 }],
+      ["bike", "f98", { type: "ftp_pct", value: 98 }],
+      ["swim", "c95-100", { type: "css_pct", min: 95, max: 100 }],
+      ["run", "h70-80", { type: "hr_pct_max", min: 70, max: 80 }],
+      ["swim", "z4", { type: "hr_zone", value: 4 }],
+      ["bike", "e10", { type: "rpe", value: 10 }],
+      ["bike", "w230-245", { type: "power_watts", min: 230, max: 245 }],
+      ["run", "p228", { type: "pace_per_km", value: "3:48" }],
+      ["swim", "s105", { type: "pace_per_100m", value: "1:45" }],
+    ]
+  ) {
+    const result = expanded({ s: sport, k: "E", m: 1, a: [{ l: "a", x: 41, u: "s", q }] });
+    assert.equal(result.type, "Easy");
+    assert.deepEqual(result.structure.segments[0], { label: "work", duration_minutes: 0.68, target });
+  }
+  const a = ["w", "d", "a", "r", "c"].map((l) => ({ l, x: 60, u: "s", q: "e3" }));
+  const result = expanded({ s: "run", k: "T", m: 5, a });
+  assert.equal(result.type, "Tempo");
+  assert.deepEqual(result.structure.segments.map((s) => s.label), [
+    "warmup",
+    "drill",
+    "work",
+    "recovery",
+    "cooldown",
+  ]);
+});
+
+Deno.test("canonical feedback renders distance, percentage ranges, watts and passive swim rest", () => {
+  const run = expanded({
+    ...intervals,
+    m: 47,
+    a: [
+      { l: "w", x: 600, u: "s", q: "v65-70" },
+      distanceReps,
+      { l: "c", x: 600, u: "s", q: "z1" },
+    ],
+  });
+  assert.equal(
+    formatPlannedWorkout(run.structure, "run", athlete),
+    "warmup 10' @ 4:46–5:08/km → 3×2 km @ 3:48/km (rec 2') → cooldown 10' @ Z1",
+  );
+  const bike = expanded({ s: "bike", k: "T", m: 35, a: [{ r: 2, x: 900, u: "s", q: "f98", g: 300 }] });
+  assert.equal(bike.duration_minutes, 35);
+  assert.equal(formatPlannedWorkout(bike.structure, "bike", athlete), "2×15' @ 245 W (rec 5')");
+  const swim = expanded({ s: "swim", k: "I", m: 8, a: [{ r: 4, x: 100, u: "m", q: "c100", g: 20 }] });
+  assert.equal(swim.duration_minutes, 8);
+  assert.equal(swim.structure.segments[0].rest_seconds, 20);
+  assert.equal(swim.structure.segments[0].recovery, undefined);
+  assert.equal(formatPlannedWorkout(swim.structure, "swim", athlete), "4×100 m @ 1:40/100m (rest 20s)");
+});
+
+Deno.test("distance durations resolve pace, percentage midpoints and sport fallbacks", () => {
+  for (
+    const [s, x, q, profile, expected] of [
+      ["run", 2000, "v75-85", athlete, 500],
+      ["run", 3000, "e3", athlete, 800],
+      ["run", 1000, "v75", {}, 300],
+      ["swim", 200, "s90", athlete, 180],
+      ["swim", 200, "c75-85", athlete, 250],
+      ["swim", 200, "e4", athlete, 200],
+      ["swim", 200, "c90", {}, 220],
+      ["bike", 10000, "w250", athlete, 1200],
+    ] as const
+  ) {
+    const m = Math.round(expected / 60);
+    const result = expanded({ s, m, k: "E", a: [{ l: "a", x, u: "m", q }] }, profile);
+    assert.equal(result.duration_minutes, m);
+    assert.equal(segmentSeconds(result.structure.segments[0], s, profile), expected);
+  }
+});
+
+Deno.test("server reconciles small and intermediate errors, rejects beyond 8 minutes or 20%, applies caps last", () => {
+  function timed(m: number, actual: number) {
+    return { s: "run", k: "E", m, a: [{ l: "a", x: actual * 60, u: "s", q: "e4" }] };
+  }
+  for (const [m, actual] of [[30, 25], [30, 38], [90, 99], [100, 120], [100, 80], [420, 422]]) {
+    assert.equal(expanded(timed(m, actual)).duration_minutes, Math.min(420, actual));
+  }
+  for (const [m, actual] of [[30, 39], [30, 21], [100, 121], [100, 79]]) {
+    assert.throws(() => expanded(timed(m, actual)), /Duration mismatch/);
+  }
+  assert.throws(() => customFixture([timed(30, 34), timed(30, 30)], { tue_duration: 60 }), /Daily cap/);
+  assert.throws(() => expanded(intervals, { run_days: ["Wednesday"] }), /Unavailable sport/);
+  assert.throws(
+    () => expanded(intervals, { bike_days: ["Tuesday"], run_days: null }),
+    /Unavailable sport/,
+  );
+});
+
+Deno.test("invalid custom grammar, ranges, sports, depth, measures and excessive leaves are rejected", () => {
+  for (
+    const q of [
+      "",
+      "3:48",
+      "v90%",
+      "p228-230",
+      "p228.5",
+      "v95-90",
+      "v49",
+      "v106",
+      "p149",
+      "p601",
+      "p180",
+      "p405",
+      "f80",
+      "c95",
+      "s95",
+      "w200",
+      "z6",
+      "z2-3",
+      "e0",
+      "e11",
+      "h101",
+      "h49",
+    ]
+  ) {
+    assert.throws(
+      () => expanded({ ...intervals, a: [{ ...distanceReps, q }] }),
+      /target|sport|VMA|integer|seconds/i,
+      q,
+    );
+  }
+  for (
+    const [s, q] of [["bike", "w801"], ["bike", "f39"], ["swim", "c121"], ["swim", "s59"], [
+      "swim",
+      "p200",
+    ]]
+  ) {
+    assert.throws(
+      () => expanded({ s, k: "E", m: 1, a: [{ l: "a", x: 60, u: "s", q }] }),
+      /target|sport/i,
+    );
+  }
+  const leaf = { label: "work", duration_minutes: 1 };
+  const block = { label: "repeat", repeats: 30, segments: [leaf], rest_seconds: 10 };
+  for (
+    const segments of [
+      [],
+      Array(17).fill(leaf),
+      [block, block, block],
+      [{ ...block, segments: [block] }],
+      [{ ...leaf, distance_meters: 10 }],
+      [{ label: "work" }],
+      [{ ...leaf, label: "anything" }],
+      [{ ...leaf, duration_minutes: Infinity }],
+      [{ ...leaf, cue: "x".repeat(81) }],
+      [{ ...leaf, target: { type: "pace_per_km", value: "3:99" } }],
+      [{ ...leaf, target: { type: "rpe", value: 4, max: 7 } }],
+    ]
+  ) assert.throws(() => validateSessionStructure({ segments }, "run", athlete));
+  for (
+    const a of [[], [{ ...distanceReps, r: 31 }], [{ ...distanceReps, g: 9 }], [{
+      ...distanceReps,
+      x: -1,
+    }]]
+  ) {
+    assert.throws(() => expanded({ ...intervals, a }));
+  }
+  assert.throws(
+    () => expanded({ ...intervals, a: [{ l: "w", x: 1200, u: "s", q: "e4" }] }),
+    /requires work/,
+  );
+});
+
+Deno.test("only Astra can prescribe custom adds and updates, preserving sport and existing bookings", () => {
+  const add = {
+    op: "add",
+    week_number: 1,
+    day: "Tuesday",
+    is_brick: false,
+    custom: intervals,
+    notes: null,
+  };
+  const update = { op: "update", session_id: move.session_id, custom: intervals, notes: null };
+  const result = validateProposal(modify([add, update]), current, today, lib);
+  for (const op of result.payload.operations!) {
+    assert("structure" in op && !("custom" in op));
+    assert.equal(op.duration_minutes, 27);
+    assert.equal(op.template_id, expanded(intervals).template_id);
+    assert.deepEqual(op.structure, expanded(intervals).structure);
+  }
+  assert.throws(() => validateProposal(modify([add]), current, today, lib, new Set(), { luna: true }));
+  assert.throws(
+    () =>
+      validateProposal(
+        modify([{ ...update, custom: { ...intervals, s: "bike" } }]),
+        current,
+        today,
+        lib,
+      ),
+    /sport/,
+  );
+  assert.throws(
+    () =>
+      validateProposal(modify([add]), current, today, lib, new Set(), {
+        availability: { tue_duration: 56 },
+      }),
+    /Daily cap/,
+  );
+});
+
+const emmanuel = {
+  ...athlete,
+  time_objective_minutes: 37,
+  run_days: ["Monday", "Tuesday", "Friday", "Sunday"],
+  preferred_hard_days: ["Tuesday", "Friday"],
+  mon_duration: 60,
+  tue_duration: 75,
+  fri_duration: 60,
+  sun_duration: 120,
+};
+const recentRun = {
+  run: {
+    d28: { min: 800, sessions: 16 },
+    longest_28d_min: 70,
+    quality_28d: {
+      total_count: 7,
+      sessions: [{ confidence: "recorded", work_total_m: 6000, work_sec_km: 229, recovery_sec: 120 }],
+    },
+  },
+};
+function timedRun(d: number, m: number, k = "E", q = "v70") {
+  return { d, b: false, n: null, s: "run", k, m, a: [{ l: "a", x: m * 60, u: "s", q }] };
+}
+
+Deno.test("progression warnings include the original six diagnostics without rejecting a valid plan", () => {
+  const { compact, opts } = compactFixture(today, "2027-01-31");
+  const warnings: string[] = [];
+  const short = { ...timedRun(1, 23, "I"), a: [{ r: 6, x: 180, u: "s", q: "p228", g: 60 }] };
+  const sessions = [short, timedRun(0, 52), timedRun(4, 55), timedRun(6, 70)];
+  const result = expandCompactPlan({
+    ...compact,
+    weeks: [
+      ...[sessions, sessions, [...sessions.slice(0, 3), timedRun(6, 120)]].map((sessions, i) => ({
+        phase: i === 2 ? "Peak" : "Build",
+        is_recovery: false,
+        sessions,
+      })),
+      compact.weeks.at(-1),
+    ],
+  }, { ...opts, availability: emmanuel, metrics: recentRun, warn: (w) => warnings.push(w) });
+  assert.equal(result.payload.weeks?.length, 4);
+  const issues = warnings.map((w) => JSON.parse(w));
+  assert(issues.every((w) => w.event === "coach-progression"));
+  assert.deepEqual(Object.fromEntries(issues.map((w) => [w.code, w.weeks])), {
+    subT_share: [1, 2, 3],
+    quality_missing: [1, 2, 3],
+    quality_regression: [1],
+    volume_flat: [2],
+    volume_spike: [3],
+    long_stalled: [2],
+    specificity_missing: [3],
+  });
+});
+
+type PlannedRun = QualityWeek["sessions"][number];
+
+function trainingWeek(n: number, sessions: PlannedRun[], phase = "Base"): QualityWeek {
+  return {
+    week_number: n,
+    start_date: addDays(today, (n - 1) * 7),
+    phase,
+    is_recovery: phase === "Recovery",
+    sessions,
+  };
+}
+
+function warningsFor(
+  weeks: QualityWeek[],
+  metrics: ProgressionMetrics = recentRun,
+  profile: Record<string, unknown> = emmanuel,
+) {
+  const warnings: Record<string, number[]> = {};
+  const codes = checkProgression(weeks, metrics, profile, "10K", (line) => {
+    const { code, weeks } = JSON.parse(line);
+    warnings[code] = weeks;
+  });
+  assert.deepEqual(codes, Object.keys(warnings));
+  return warnings;
+}
+
+function qualityRun(q: string, minutes: number, day = "Tuesday"): PlannedRun {
+  const run = expandCustom({
+    s: "run",
+    k: "I",
+    m: 50,
+    a: [
+      { l: "w", x: 600, u: "s", q: "v65" },
+      { r: 2, x: minutes * 30, u: "s", q, g: 60 },
+      { l: "c", x: (39 - minutes) * 60, u: "s", q: "v60" },
+    ],
+  });
+  return { ...run, day, structure: validateSessionStructure(run.structure, "run") };
+}
+
+Deno.test("volume_spike caps normal growth across deloads, long runs and partial Week 1", () => {
+  function week(n: number, volume: number, long: number) {
+    return trainingWeek(n, [
+      { ...session, duration_minutes: long },
+      ...["Monday", "Friday", "Sunday"].map((day) => ({
+        ...session,
+        day,
+        duration_minutes: (volume - long) / 3,
+      })),
+    ]);
+  }
+  const first = week(1, 200, 80);
+  const rest = trainingWeek(2, [], "Recovery");
+  assert.equal(warningsFor([first, rest, week(3, 220, 90)]).volume_spike, undefined);
+  assert.deepEqual(warningsFor([first, rest, week(3, 221, 90)]).volume_spike, [3]);
+  assert.deepEqual(warningsFor([first, rest, week(3, 210, 91)]).volume_spike, [3]);
+  assert.deepEqual(warningsFor([week(1, 200, 81)]).volume_spike, [1]);
+  const partial = {
+    ...trainingWeek(1, [{ ...session, day: "Sunday", duration_minutes: 64 }]),
+    start_date: addDays(today, 5),
+  };
+  assert.deepEqual(warningsFor([partial]).volume_spike, [1]); // 64 × 7/2 = 224
+  const shorter = { ...partial, sessions: [{ ...session, day: "Sunday", duration_minutes: 60 }] };
+  assert.equal(warningsFor([shorter]).volume_spike, undefined);
+  assert.deepEqual(
+    warningsFor([shorter], { ...recentRun, week_to_date: { run_min: 161 } }).volume_spike,
+    [1],
+  );
+});
+
+Deno.test("subT_share counts only work across all runs, including repeats and easy-run finishes", () => {
+  for (const q of ["v80", "v85-89", "h80", "h88", "z3", "z4", "p235", "p255"]) {
+    for (const minutes of [14, 15, 30, 31]) {
+      const finish = { ...qualityRun(q, minutes), type: "Easy" };
+      const easy = { ...qualityRun("v70", 20, "Friday"), type: "Easy" };
+      const result = warningsFor([trainingWeek(1, [finish, easy])]);
+      assert.deepEqual(result.subT_share, minutes < 15 || minutes > 30 ? [1] : undefined, q);
+    }
+  }
+  const mixed = qualityRun("p245", 15);
+  mixed.structure!.segments.push(
+    { label: "recovery", duration_minutes: 10, target: { type: "hr_zone", value: 5 } },
+    { label: "cooldown", duration_minutes: 10, target: { type: "hr_zone", value: 3 } },
+  );
+  const week = trainingWeek(1, [mixed, qualityRun("p235", 15, "Friday")]);
+  const result = warningsFor([week]);
+  assert.equal(result.subT_share, undefined);
+  assert.equal(result.x_too_early, undefined);
+  assert.equal(result.intensity_too_high, undefined);
+  for (const phase of ["Recovery", "Taper"]) {
+    assert.equal(warningsFor([trainingWeek(1, [session], phase)]).subT_share, undefined);
+  }
+  assert.equal(
+    warningsFor([{ ...trainingWeek(1, [session]), start_date: addDays(today, 1) }]).subT_share,
+    undefined,
+  );
+});
+
+Deno.test("x_too_early recognizes Base VO2 targets and exempts individual strides through 30 s", () => {
+  for (const q of ["v93", "h90", "z5", "e9", "p224"]) {
+    const reps = qualityRun(q, 2);
+    assert.deepEqual(warningsFor([trainingWeek(1, [reps])]).x_too_early, [1], q);
+    assert.equal(warningsFor([trainingWeek(1, [reps], "Build")]).x_too_early, undefined);
+    assert.equal(warningsFor([trainingWeek(1, [qualityRun(q, 1)])]).x_too_early, undefined);
+  }
+  for (const q of ["v92", "h89", "z4", "e8", "p225"]) {
+    assert.equal(warningsFor([trainingWeek(1, [qualityRun(q, 2)])]).x_too_early, undefined, q);
+  }
+});
+
+Deno.test("intensity_too_high enforces the non-Peak, Peak and combined Z3+ limits", () => {
+  function high(q: string, minutes: number, phase = "Build", subT = 20) {
+    const runs = [qualityRun(q, minutes), qualityRun("v85", subT, "Friday")];
+    return warningsFor([trainingWeek(1, runs, phase)]).intensity_too_high;
+  }
+  for (const q of ["v90", "h89", "z5", "e9", "p229", "p222"]) {
+    assert.equal(high(q, 10), undefined, q);
+    assert.deepEqual(high(q, 11), [1], q);
+    assert.equal(high(q, 12, "Peak"), undefined, q);
+    assert.deepEqual(high(q, 13, "Peak"), [1], q);
+  }
+  assert.equal(high("p222", 8, "Build", 24), undefined);
+  assert.deepEqual(high("p222", 8, "Build", 25), [1]);
+  assert.deepEqual(high("e6", 9, "Build", 24), [1]);
+});
+
+Deno.test("hard_too_frequent uses available days, calendar order and Sunday to Monday spacing", () => {
+  const hard = (day: string) => qualityRun("h85", 10, day);
+  const three = trainingWeek(1, ["Friday", "Monday", "Wednesday"].map(hard));
+  const fiveDays = { ...emmanuel, run_days: [...emmanuel.run_days, "Wednesday"] };
+  assert.deepEqual(warningsFor([three]).hard_too_frequent, [1]);
+  assert.equal(warningsFor([three], recentRun, fiveDays).hard_too_frequent, undefined);
+  const four = { ...three, sessions: [...three.sessions, hard("Sunday")] };
+  assert.deepEqual(warningsFor([four], recentRun, fiveDays).hard_too_frequent, [1]);
+  const sunday = trainingWeek(1, [hard("Sunday")], "Recovery");
+  const monday = trainingWeek(2, [{ ...hard("Monday"), type: "Tempo" }]);
+  assert.deepEqual(warningsFor([sunday, monday]).hard_too_frequent, [2]);
+  assert.equal(warningsFor([sunday, trainingWeek(2, [hard("Tuesday")])]).hard_too_frequent, undefined);
+  assert.deepEqual(
+    warningsFor([trainingWeek(1, [hard("Friday"), hard("Thursday")])]).hard_too_frequent,
+    [1],
+  );
+});
+
+Deno.test("pace_progression_without_evidence compares median sub-T pace only before testing", () => {
+  const first = trainingWeek(1, [qualityRun("p245", 20), qualityRun("p235", 20, "Friday")]);
+  const warning = (weeks: QualityWeek[]) => warningsFor(weeks).pace_progression_without_evidence;
+  assert.equal(warning([first, trainingWeek(2, [qualityRun("p237", 20)])]), undefined);
+  const faster = trainingWeek(3, [qualityRun("p236", 20)], "Build");
+  assert.deepEqual(warning([first, trainingWeek(2, [], "Recovery"), faster]), [3]);
+  for (const notes of ["Test 5 km", "Time trial", "tune-up", "5K", "10K"]) {
+    const test = { ...qualityRun("p218", 16), notes };
+    assert.equal(warning([first, trainingWeek(2, [test], "Recovery"), faster]), undefined, notes);
+    const later = { ...faster, sessions: [...faster.sessions, { ...test, day: "Friday" }] };
+    assert.deepEqual(warning([first, later]), [3]);
+  }
+});
+
+Deno.test("Emmanuel's Norwegian Singles + 10K Hybrid plan passes all progression checks", () => {
+  const { compact, opts } = compactFixture(today, "2027-03-28");
+  function reps(d: number, n: string, r: number, x: number, u: string, q: string, g = 60) {
+    const seconds = u === "s" ? x : x / 1000 * Number(q.slice(1));
+    return {
+      ...timedRun(d, Math.round(20 + (r * seconds + (r - 1) * g) / 60), "I"),
+      n,
+      a: [
+        { l: "w", x: 720, u: "s", q: "v65" },
+        { r, x, u, q, g },
+        { l: "c", x: 480, u: "s", q: "v60" },
+      ],
+    };
+  }
+  const subT = (r: number, minutes: number) =>
+    reps(1, "Sub-seuil – répétitions longues", r, minutes * 60, "s", "p245");
+  const short = (r: number) => reps(4, "Sub-seuil – répétitions courtes", r, 180, "s", "p235");
+  const x = reps(4, "Séance X – VMA", 4, 240, "s", "h90-95", 120);
+  const test = {
+    ...timedRun(4, 38, "I"),
+    n: "Test 5 km",
+    a: [
+      { l: "w", x: 720, u: "s", q: "v65" },
+      { l: "a", x: 5000, u: "m", q: "p216" },
+      { l: "c", x: 480, u: "s", q: "v60" },
+    ],
+  };
+  const specific = (meters: number) => reps(4, "Allure 10 km", 3, meters, "m", "p222", 90);
+  function normal(
+    phase: string,
+    total: number,
+    long: number,
+    tue: ReturnType<typeof reps>,
+    fri: { m: number },
+  ) {
+    return {
+      phase,
+      is_recovery: false,
+      sessions: [timedRun(0, total - long - tue.m - fri.m), tue, fri, timedRun(6, long)],
+    };
+  }
+  function recovery(long: number) {
+    return {
+      phase: "Recovery",
+      is_recovery: true,
+      sessions: [timedRun(1, 50), timedRun(4, 50), timedRun(6, long)],
+    };
+  }
+  const weeks = [
+    normal("Base", 200, 75, subT(3, 7), short(7)),
+    normal("Base", 210, 80, subT(3, 8), short(7)),
+    normal("Base", 220, 85, subT(3, 8), short(8)),
+    recovery(65),
+    normal("Build", 231, 90, subT(4, 9), x),
+    normal("Build", 240, 95, subT(4, 9), test),
+    normal("Build", 250, 100, subT(4, 10), x),
+    recovery(90),
+    normal("Peak", 258, 100, subT(4, 10), specific(1500)),
+    normal("Peak", 266, 100, subT(5, 9), specific(1750)),
+    normal("Peak", 275, 100, subT(5, 10), specific(2000)),
+    {
+      phase: "Taper",
+      is_recovery: false,
+      sessions: [
+        timedRun(0, 60),
+        reps(1, "Allure 10 km", 2, 1000, "m", "p222"),
+        timedRun(4, 50),
+        ...compact.weeks.at(-1)!.sessions,
+      ],
+    },
+  ];
+  const result = expandCompactPlan({ ...compact, weeks }, {
+    ...opts,
+    availability: emmanuel,
+    metrics: recentRun,
+    warn: assert.fail,
+  });
+  const planWeeks = result.payload.weeks!;
+  assert.equal(planWeeks.length, 12);
+  assert.equal(planWeeks[5].sessions[2].notes, "Test 5 km");
+  assert.deepEqual(checkProgression(planWeeks.slice(0, 4), recentRun, emmanuel, "10K", assert.fail), []);
+  assert.deepEqual(checkProgression(planWeeks, recentRun, emmanuel, "10K", assert.fail), []);
 });

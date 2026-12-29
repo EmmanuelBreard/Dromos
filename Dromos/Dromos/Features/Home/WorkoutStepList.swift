@@ -51,7 +51,7 @@ struct WorkoutStepList: View {
     /// Standard step row: name on the left, duration on the right.
     /// Splits `"15' warmup - 156 W"` into `"warmup"` (primary) + `"15'"` (right) + `"@ 156 W"` (target sub-line).
     private func simpleRow(for step: StepSummary) -> some View {
-        let parts = parseStep(step.text)
+        let parts = Self.parseStep(step.text)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline) {
                 Text(parts.name)
@@ -114,16 +114,15 @@ struct WorkoutStepList: View {
 
     /// Parsed components of a non-repeat step string.
     /// Example: `"15' warmup - 156 W"` → name `"warmup"`, duration `"15'"`, target `"156 W"`.
-    private struct ParsedStep {
+    struct ParsedStep {
         let name: String
         let duration: String
         let target: String?
     }
 
     /// `WorkoutLibraryService` formats steps consistently as `"<duration> <label>[ - <metric>]"`.
-    /// This helper unpacks that into the three slots we render. Falls back to using the entire
-    /// string as `name` if the format diverges, so we never crash on an unexpected template.
-    private func parseStep(_ text: String) -> ParsedStep {
+    /// Keep a distance unit with the number and allow the label to contain spaces.
+    static func parseStep(_ text: String) -> ParsedStep {
         // Split off the optional " - <target>" tail first so leading "<duration> <label>" stays intact.
         let (head, target): (String, String?) = {
             if let dashRange = text.range(of: " - ") {
@@ -132,13 +131,15 @@ struct WorkoutStepList: View {
             return (text, nil)
         }()
 
-        // Head is "<duration> <label>" — duration is the first whitespace-delimited token.
+        // A space-separated distance unit belongs to the measure, including fractional km.
         let trimmed = head.trimmingCharacters(in: .whitespaces)
-        if let firstSpace = trimmed.firstIndex(of: " ") {
-            let duration = String(trimmed[..<firstSpace])
-            let name = String(trimmed[trimmed.index(after: firstSpace)...])
-                .trimmingCharacters(in: .whitespaces)
-            return ParsedStep(name: name.isEmpty ? trimmed : name, duration: duration, target: target)
+        let tokens = trimmed.split(separator: " ", maxSplits: 2)
+        if tokens.count >= 2 {
+            let unit = tokens[1] == "km" || tokens[1] == "m"
+            let count = unit ? 2 : 1
+            let duration = tokens.prefix(count).joined(separator: " ")
+            let name = tokens.dropFirst(count).joined(separator: " ")
+            return ParsedStep(name: name, duration: duration, target: target)
         }
         // Single token — render entire string as duration column for clarity.
         return ParsedStep(name: "", duration: trimmed, target: target)

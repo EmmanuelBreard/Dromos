@@ -7,6 +7,31 @@
 
 import SwiftUI
 
+/// Fit short gaps and dense repeats inside the card while preserving the relative
+/// widths of longer efforts. Both views use the same positions for bars and hit testing.
+struct WorkoutBarLayout {
+    let spacing: CGFloat
+    let widths: [CGFloat]
+    let centers: [CGFloat]
+
+    init(weights: [Double], width: CGFloat) {
+        let count = CGFloat(max(1, weights.count))
+        let gap = min(2, width / (4 * count))
+        let available = max(0, width - gap * (count - 1))
+        let total = weights.reduce(0, +)
+        let raw = weights.map { max(2, total > 0 ? CGFloat($0 / total) * available : 0) }
+        let scale = available / max(1, raw.reduce(0, +))
+        let fitted = raw.map { $0 * scale }
+        var x: CGFloat = 0
+        spacing = gap
+        widths = fitted
+        centers = fitted.map { bar in
+            defer { x += bar + gap }
+            return x + bar / 2
+        }
+    }
+}
+
 /// Compact horizontal "shape" of a workout — a 56pt-tall stack of intensity-colored bars
 /// flex-sized by segment duration (or distance for swim).
 ///
@@ -24,14 +49,8 @@ struct WorkoutShape: View {
     /// Fixed outer height. Tuned to read as a "shape" (not a chart) at the card scale.
     private let outerHeight: CGFloat = 56
 
-    /// Minimum bar width so a very short segment (e.g. 30s recovery) stays visible.
-    private let minBarWidth: CGFloat = 2
-
     /// Per-bar corner radius — soft enough to feel like a shape, sharp enough to read as data.
     private let barCornerRadius: CGFloat = 3
-
-    /// Inter-bar spacing. Mirrors `WorkoutGraphView` so widths reconcile when both render.
-    private let interBarSpacing: CGFloat = 2
 
     /// Total weight used to flex bars. We prefer duration; fall back to distance for swim
     /// segments that carry only `distanceMeters`.
@@ -49,16 +68,11 @@ struct WorkoutShape: View {
             // arbitrary numeric weight — we have to translate "this segment is X% of the total
             // duration" into a pixel width ourselves. Same approach as `WorkoutGraphView`.
             GeometryReader { geo in
-                let totalSpacing = CGFloat(max(0, segments.count - 1)) * interBarSpacing
-                let usableWidth = max(0, geo.size.width - totalSpacing)
-
-                HStack(alignment: .bottom, spacing: interBarSpacing) {
-                    ForEach(segments) { segment in
+                let layout = WorkoutBarLayout(weights: segments.map { weight(for: $0) }, width: geo.size.width)
+                HStack(alignment: .bottom, spacing: layout.spacing) {
+                    ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
                         let effectivePct = effectiveIntensity(for: segment)
-                        let barWidth = max(
-                            CGFloat(weight(for: segment) / totalWeight) * usableWidth,
-                            minBarWidth
-                        )
+                        let barWidth = layout.widths[index]
                         let barHeight = heightFraction(for: effectivePct) * outerHeight
 
                         RoundedRectangle(cornerRadius: barCornerRadius)

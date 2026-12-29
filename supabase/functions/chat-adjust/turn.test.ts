@@ -107,6 +107,7 @@ Deno.test("Dec 27 recorded reps replace conflicting lap evidence without combini
     blocks: 3,
     median_block_m: 2000,
     work_total_m: 6000,
+    recovery_sec: 120,
     work_sec_km: 234,
     hr_range: [169, 181],
     summary: dec27Summary,
@@ -310,7 +311,12 @@ const context = {
   plan: olympic,
   profile: { race_objective: "Olympic", vma: 18, preferred_hard_days: null },
   baseline_90_days: [{ sport: "run", workouts: 35 }],
-  metrics: { as_of: today, run: { d7: { sessions: 2 } }, recent7: [[today, "run", 45, 8]], anchors: {} },
+  metrics: {
+    as_of: today,
+    run: { d7: { sessions: 2 } },
+    recent7: [[today, "run", 45, 8]],
+    anchors: {},
+  },
 };
 const lib: Library = new Map();
 for (
@@ -506,7 +512,7 @@ Deno.test("Luna escalation merges intake, streams Astra, saves a single replacem
     const [luna, astra] = calls;
     assert.equal(luna.response_format, lunaResponseFormat);
     assert.equal(astra.model, "gpt-6.3-astra");
-    assert.equal(astra.reasoning_effort, "medium");
+    assert.equal(astra.reasoning_effort, "high");
     assert.equal(astra.response_format, astraCreatePlanFormat);
     assert(luna.stream && astra.stream);
     assert.match(astra.messages[0].content, /You are Astra/);
@@ -535,11 +541,17 @@ Deno.test("Luna escalation merges intake, streams Astra, saves a single replacem
     assert.equal(cards.length, 1);
     assert.equal(cards[0].proposal_id, "card");
     assert.equal(cards[0].kind, "create_plan");
-    assert.deepEqual(warnings, []);
+    assert.deepEqual(warnings.map((w) => JSON.parse(w).code), [
+      "subT_share",
+      "volume_flat",
+      "specificity_missing",
+    ]);
     assert(!output.includes("private routing text"));
     assert(output.includes(": preparing plan\n\n"));
     assert.equal(output.match(/event: status/g)?.length ?? 0, supportsStatus ? 1 : 0);
-    if (supportsStatus) assert(output.startsWith('event: status\ndata: {"phase":"preparing_plan"}\n\n'));
+    if (supportsStatus) {
+      assert(output.startsWith('event: status\ndata: {"phase":"preparing_plan"}\n\n'));
+    }
     const usageLogs = logs.map((l) => JSON.parse(l));
     assert.deepEqual(usageLogs.map((l) => l.model), ["gpt-6-luna", "gpt-6.3-astra"]);
     assert.deepEqual(usageLogs.map((l) => l.reasoning_tokens), [0, 32]);
@@ -576,7 +588,12 @@ Deno.test("pushback on an active plan produces a full Astra replacement against 
     },
     message: pushback,
   });
-  assert.deepEqual(warnings, []);
+  assert.deepEqual(warnings.map((w) => JSON.parse(w).code), [
+    "subT_share",
+    "quality_missing",
+    "volume_flat",
+    "specificity_missing",
+  ]);
   const [luna, astra] = calls;
   assert.equal(luna.response_format, lunaResponseFormat);
   assert.match(luna.messages[0].content, /complete rebuilds or recalibrations of active plans/);
@@ -611,7 +628,11 @@ Deno.test("pushback on a pending full plan revises the proposal before it is app
     { ...escalation, profile_updates: null },
     revised,
   ], { context: pending, orderedHistory, message: pushback });
-  assert.deepEqual(warnings, []);
+  assert.deepEqual(warnings.map((w) => JSON.parse(w).code), [
+    "subT_share",
+    "volume_flat",
+    "specificity_missing",
+  ]);
   assert.match(calls[0].messages[0].content, /requested revisions to pending full-plan proposals/);
   assert.equal(calls[1].response_format, astraCreatePlanFormat);
   assert.deepEqual(calls[1].messages.slice(2, -1), orderedHistory);
@@ -672,7 +693,11 @@ Deno.test("a final hard-day answer replaces a stale Olympic goal and starts the 
     assert.equal(payload?.plan?.race_date, goal.race_date);
     assert.equal(payload?.weeks?.[0].sessions[0].day, "Tuesday");
     assert.equal(cards[0].kind, "create_plan");
-    assert.deepEqual(warnings, []);
+    assert.deepEqual(warnings.map((w) => JSON.parse(w).code), [
+      "subT_share",
+      "volume_flat",
+      "specificity_missing",
+    ]);
   } finally {
     mock.timers.reset();
   }
@@ -842,8 +867,8 @@ Deno.test("Astra transport and validation failures retain validated answers and 
       { ...prepared, weeks: [] },
     ]
   ) {
-    const { calls, saved, cards, warnings, logs } = await runTurn([escalation, failure]);
-    assert.equal(calls.length, 2);
+    const { calls, saved, cards, warnings, logs } = await runTurn([escalation, failure, failure]);
+    assert.equal(calls.length, "weeks" in failure ? 3 : 2);
     assert.equal(saved.p_proposal, null);
     assert.deepEqual(saved.p_profile, profile);
     assert.match(saved.p_reply, /Je n'ai pas pu préparer/);
@@ -851,7 +876,9 @@ Deno.test("Astra transport and validation failures retain validated answers and 
     assert.equal(warnings.length, 1);
     assert(![...logs, ...warnings].join().includes(secret));
   }
-  const { saved } = await runTurn([escalation, new Error(secret)], { message: "Please make the plan." });
+  const { saved } = await runTurn([escalation, new Error(secret)], {
+    message: "Please make the plan.",
+  });
   assert.match(saved.p_reply, /I couldn't prepare/);
 });
 
@@ -950,6 +977,7 @@ Deno.test("Astra edits count unchanged bookings against aggregate daily caps", a
     const { saved, warnings } = await runTurn([
       { ...escalation, escalate_to_planner: "modify_sessions", profile_updates: null },
       { reply: "Review the changes.", proposal: { ...edit, operations } },
+      { reply: "Retry.", proposal: { ...edit, operations } },
     ], { context: active, message: "Rebuild the next two weeks." });
     assert.equal(!!saved.p_proposal, replace);
     if (!replace) {
@@ -959,4 +987,131 @@ Deno.test("Astra edits count unchanged bookings against aggregate daily caps", a
       });
     }
   }
+});
+
+const directPlan = { context: { ...context, profile: { ...profile, vma: 18 } }, message: "Réessaye" };
+const reps = { r: 3, x: 2000, u: "m", q: "p228", g: 120 };
+const prescription = {
+  s: "run",
+  k: "I",
+  m: 52,
+  a: [
+    { l: "w", x: 900, u: "s", q: "v65" },
+    reps,
+    { l: "c", x: 600, u: "s", q: "v60" },
+  ],
+};
+function customPlan(m: number) {
+  return {
+    ...prepared,
+    weeks: prepared.weeks.map((w, i) =>
+      i !== 1 ? w : {
+        ...w,
+        sessions: [{ d: 4, b: false, n: null, ...prescription, m }],
+      }
+    ),
+  };
+}
+
+Deno.test("Emmanuel's Dec 27 recorded 3×2 km guides a comparable custom prescription after one repair", async () => {
+  const quality = runQualityEvidence([dec27Run], dec27Laps, today, { vma: 18 }, dec27Segments);
+  const bad = customPlan(32);
+  const { calls, saved, cards, output, warnings } = await runTurn([
+    bad,
+    { ...customPlan(52), reply: "Hidden repair reply" },
+  ], {
+    ...directPlan,
+    supportsStatus: true,
+    context: { ...directPlan.context, metrics: { run: { quality_28d: quality } } },
+  });
+  assert.deepEqual(calls.map((c) => c.reasoning_effort), ["high", "medium"]);
+  assert(
+    calls.every((c) => c.model === "gpt-6.3-astra" && c.response_format === astraCreatePlanFormat),
+  );
+  assert.deepEqual(JSON.parse(calls[1].messages.at(-2)!.content), bad);
+  assert.match(
+    calls[1].messages.at(-1)!.content,
+    /weeks\[1\].sessions\[0\]: Duration mismatch: m=32, computed 52 min/,
+  );
+  assert.equal(
+    JSON.parse(calls[0].messages[1].content).metrics.run.quality_28d.sessions[0].recovery_sec,
+    120,
+  );
+  assert.equal(cards.length, 1);
+  assert.equal(output.match(/event: status/g)?.length, 1);
+  assert.equal(saved.p_reply, prepared.reply);
+  assert(!output.includes("Hidden repair"));
+  assert.match(cards[0].changes[1].after, /3×2 km @ 3:48\/km \(rec 2'\)/);
+  assert.equal(saved.p_proposal?.payload.weeks?.[1].sessions[0].duration_minutes, 52);
+  assert(!warnings.some((w) => w.includes("quality_regression")));
+});
+
+Deno.test("invalid repair stops after two Astra calls and emits just one fallback", async () => {
+  const { calls, cards, saved, warnings } = await runTurn([customPlan(10), customPlan(15)], directPlan);
+  assert.equal(calls.length, 2);
+  assert.equal(cards.length, 0);
+  assert.equal(saved.p_proposal, null);
+  assert.equal(saved.p_reply.split(prepared.reply).length, 2);
+  assert.equal(saved.p_reply.match(/Je n'ai pas pu/g)?.length, 1);
+  assert.equal(warnings.length, 1);
+});
+
+Deno.test("Astra only repairs with at least 25 seconds left on the shared deadline", async () => {
+  for (const elapsed of [90_000, 90_001]) {
+    mock.timers.enable({ apis: ["Date"], now: Date.parse(today + "T10:00:00Z") });
+    try {
+      const { calls, response, saves, signals } = startTurn(
+        [customPlan(15), customPlan(52)],
+        directPlan,
+      );
+      mock.timers.tick(elapsed);
+      await response.text();
+      assert.equal(calls.length, elapsed === 90_000 ? 2 : 1);
+      assert.equal(!!saves[0].p_proposal, elapsed === 90_000);
+      assert(signals.every((s) => s === signals[0]));
+    } finally {
+      mock.timers.reset();
+    }
+  }
+});
+
+Deno.test("custom edits repair only the offending operation without streaming another reply", async () => {
+  const change = (m: number) => ({
+    reply: "Review the intervals.",
+    proposal: {
+      ...edit,
+      operations: [{
+        op: "update",
+        session_id: upcoming.id,
+        custom: { ...prescription, m },
+        notes: null,
+      }],
+    },
+  });
+  const { calls, saved } = await runTurn([
+    { ...escalation, escalate_to_planner: "modify_sessions", profile_updates: null },
+    change(10),
+    change(52),
+  ], { context: active });
+  assert.deepEqual(calls.map((c) => c.reasoning_effort), ["none", "high", "medium"]);
+  assert.equal(calls[2].response_format, astraModifyFormat);
+  assert.match(calls[2].messages.at(-1)!.content, /operations\[0\]: Duration mismatch/);
+  assert.equal(saved.p_reply, change(52).reply);
+  const op = saved.p_proposal?.payload.operations?.[0];
+  assert(op?.op === "update");
+  assert.match(op.template_id, /^CUSTOM_RUN_I_/);
+});
+
+Deno.test("quality frequency counts the whole 28-day window before limiting examples", () => {
+  const runs = Array.from({ length: 10 }, (_, i) => ({
+    ...dec27Run,
+    id: String(i),
+    start_date_local: "2026-12-" + String(i + 1).padStart(2, "0"),
+  }));
+  const rows = runs.flatMap((r) => dec27Segments.map((s) => ({ ...s, activity_id: r.id })));
+  const evidence = runQualityEvidence(runs, [], today, { vma: 18 }, rows);
+  assert.equal(evidence.total_count, 9);
+  assert.equal(evidence.sessions.length, 5);
+  assert.equal(evidence.sessions[0].date, "2026-12-10");
+  assert(evidence.sessions.every((s) => s.recovery_sec === 120));
 });

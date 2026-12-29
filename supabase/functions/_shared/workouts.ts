@@ -124,7 +124,7 @@ type Split = {
   max_heartrate?: number | null;
 };
 
-type Lap = Split & { lap_index: number };
+type Lap = Split & { lap_index: number; elapsed_time?: number };
 
 export type RecordedSegment = Split & {
   segment_index: number;
@@ -185,24 +185,33 @@ function workCutoff(splits: Effort[], { monthPace, vma }: SegmentOptions) {
 }
 
 function fastBlocks(laps: Lap[], options: SegmentOptions) {
-  const splits = laps.toSorted((a, b) => a.lap_index - b.lap_index).map(effort);
+  const ordered = laps.toSorted((a, b) => a.lap_index - b.lap_index);
+  const splits = ordered.map(effort);
   const cutoff = workCutoff(splits, options);
-  const blocks: Block[] = [];
-  let block: Block | undefined;
-  for (const split of splits) {
+  const blocks: Array<Block & { gap: number }> = [];
+  let block: typeof blocks[number] | undefined;
+  let gap = 0;
+  for (const [i, split] of splits.entries()) {
     if (split.meters < 150 || split.seconds <= 0 || pace(split) > cutoff) {
+      gap += ordered[i].elapsed_time ?? split.seconds;
       block = undefined;
       continue;
     }
     if (!block || Math.abs(pace(split) - pace(block)) > 18) {
-      block = { meters: 0, seconds: 0, hr: [] };
+      block = { meters: 0, seconds: 0, hr: [], gap };
       blocks.push(block);
+      gap = 0;
     }
     block.meters += split.meters;
     block.seconds += split.seconds;
     block.hr.push(...split.hr);
   }
-  return blocks.filter(meaningfulWork);
+  // Only infer a recovery between two qualifying efforts. Speed changes
+  // without a separate slow lap don't provide recovery evidence.
+  const rests = blocks.flatMap((b, i) =>
+    i && meaningfulWork(blocks[i - 1]) && meaningfulWork(b) && b.gap > 0 ? [b.gap] : []
+  );
+  return { blocks: blocks.filter(meaningfulWork), rests };
 }
 
 function runRoles(splits: Effort[], options: SegmentOptions): (SegmentRole | undefined)[] {
@@ -269,9 +278,7 @@ function qualitySummary(reps: RecordedSegment[], rests: number[], sport: string)
     const format = (m: number) =>
       meters ? String(Math.round(m / 10) * 10) : String(+(m / 1000).toFixed(1));
     const low = format(Math.min(...distances)), high = format(Math.max(...distances));
-    summary = low === high
-      ? `${reps.length}×${low} ${unit}`
-      : `${summary} (${low}–${high} ${unit})`;
+    summary = low === high ? `${reps.length}×${low} ${unit}` : `${summary} (${low}–${high} ${unit})`;
   }
   const paces = reps.map(segmentPace).filter((p) => p != null);
   const speed = formatPaces(sport, paces);
@@ -290,7 +297,7 @@ function analyzeSegments(rows: RecordedSegment[], sport: string, options: Segmen
   const segments = ordered.map((s, i) => ({ ...s, role: roles[i] }));
   const reps = segments.filter((s) => s.role === "rep");
   const rests = segments.filter((s) => s.role === "recovery").map((s) => s.elapsed_time);
-  return { segments, reps, summary: qualitySummary(reps, rests, sport) };
+  return { segments, reps, rests, summary: qualitySummary(reps, rests, sport) };
 }
 
 export function summarizeWorkoutSegments(
@@ -398,8 +405,8 @@ export function runQualityEvidence(
   const sessions = runs.flatMap((run) => {
     const rows = segmentsByRun.get(run.id) ?? [];
     const recorded = hasRecordedSegments(rows) ? analyzeSegments(rows, "run", options) : null;
-    const blocks = recorded
-      ? recorded.reps.map(effort)
+    const { blocks, rests } = recorded
+      ? { blocks: recorded.reps.map(effort), rests: recorded.rests.filter((s) => s > 0) }
       : fastBlocks(lapsByRun.get(run.id) ?? [], options);
     const work = total(blocks);
     if (!blocks.length || (!recorded && work.meters < 1000 && work.seconds < 300)) return [];
@@ -414,19 +421,23 @@ export function runQualityEvidence(
     const mid = Math.floor(distances.length / 2);
     const median = distances.length % 2 ? distances[mid] : (distances[mid - 1] + distances[mid]) / 2;
     const hr = blocks.flatMap((b) => b.hr);
+    const recovery = rests.length
+      ? Math.round(rests.reduce((sum, s) => sum + s, 0) / rests.length)
+      : null;
     return [{
       date: run.start_date_local.slice(0, 10),
       blocks: blocks.length,
       median_block_m: Math.round(median),
       work_sec_km: Math.round(pace(work)),
       work_total_m: Math.round(work.meters),
+      ...(recovery ? { recovery_sec: recovery } : {}),
       hr_range: hr.length ? [Math.round(Math.min(...hr)), Math.round(Math.max(...hr))] : null,
       ...(recorded
         ? { confidence: "recorded" as const, summary: recorded.summary }
         : { confidence: "inferred" as const }),
     }];
   });
-  return { best_sustained_sec_km: best, sessions: sessions.slice(0, 5) };
+  return { best_sustained_sec_km: best, total_count: sessions.length, sessions: sessions.slice(0, 5) };
 }
 
 function athleteMetrics(data: Activity[], today: string, profile: Profile) {

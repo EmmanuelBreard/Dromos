@@ -16,6 +16,12 @@ import {
   workouts,
 } from "../_shared/workouts.ts";
 import { sessionDate } from "../_shared/plan-validation.ts";
+import {
+  materialize,
+  type SessionStructure,
+  type WorkoutTemplate,
+} from "../_shared/materialize-structure.ts";
+import { formatPlannedWorkout } from "../_shared/structure-summary.ts";
 import promptTemplate from "./prompts/session-feedback-v0-prompt.ts";
 
 interface PlanSessionRow {
@@ -28,6 +34,7 @@ interface PlanSessionRow {
   order_in_day: number;
   week_id: string;
   template_id: string | null;
+  structure: SessionStructure | null;
   plan_weeks: {
     id: string;
     phase: string;
@@ -82,27 +89,6 @@ interface WeekSessionRow {
   duration_minutes: number;
   matched_workout_id: string | null;
   order_in_day: number;
-}
-
-// ── Workout Library Types ────────────────────────────────────────────────────
-
-interface WorkoutSegment {
-  label: string;
-  duration_minutes?: number;
-  distance_meters?: number;
-  ftp_pct?: number;
-  mas_pct?: number;
-  pace?: string;
-  repeats?: number;
-  segments?: WorkoutSegment[];
-  recovery?: WorkoutSegment;
-  rest_seconds?: number;
-}
-
-interface WorkoutTemplate {
-  template_id: string;
-  duration_minutes: number;
-  segments: WorkoutSegment[];
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -237,133 +223,6 @@ async function fetchWorkoutLibrary(): Promise<Map<string, WorkoutTemplate>> {
   }
 }
 
-/**
- * Format a single non-repeat segment's intensity label.
- * Bike: watts from FTP. Run: km/h + pace from VMA. Swim: pace label.
- */
-function formatSegmentIntensity(
-  seg: WorkoutSegment,
-  sport: string,
-  profile: UserProfileRow | null,
-): string {
-  if (sport === "bike") {
-    if (seg.ftp_pct != null && profile?.ftp != null) {
-      return `@${Math.round(seg.ftp_pct / 100 * profile.ftp)}W`;
-    }
-    if (seg.ftp_pct != null) return `@${seg.ftp_pct}% FTP`;
-    return "";
-  }
-
-  if (sport === "run") {
-    if (seg.mas_pct != null && profile?.vma != null) {
-      const speedKmh = Math.round(seg.mas_pct / 100 * profile.vma * 10) / 10;
-      const speedMs = seg.mas_pct / 100 * profile.vma / 3.6;
-      const pace = formatPace("run", speedMs);
-      return `@${speedKmh.toFixed(1)} km/h (${pace})`;
-    }
-    if (seg.mas_pct != null) return `@${seg.mas_pct}% VMA`;
-    return "";
-  }
-
-  // Swim: use pace label
-  if (seg.pace) return `${seg.pace} pace`;
-  return "";
-}
-
-/**
- * Format a single segment (non-repeat) with its duration/distance and intensity.
- */
-function formatSingleSegment(
-  seg: WorkoutSegment,
-  sport: string,
-  profile: UserProfileRow | null,
-): string {
-  const intensity = formatSegmentIntensity(seg, sport, profile);
-  const label = seg.label.charAt(0).toUpperCase() + seg.label.slice(1);
-
-  if (sport === "swim") {
-    // Swim: distance-based or duration-based with pace label
-    if (seg.distance_meters != null) {
-      return `${label} ${seg.distance_meters}m ${intensity}`.trim();
-    }
-    if (seg.duration_minutes != null) {
-      return `${label} ${seg.duration_minutes}min ${intensity}`.trim();
-    }
-    return `${label} ${intensity}`.trim();
-  }
-
-  // Bike / Run: always duration-based with @intensity
-  if (seg.duration_minutes != null) {
-    return `${label} ${seg.duration_minutes}min ${intensity}`.trim();
-  }
-  return `${label} ${intensity}`.trim();
-}
-
-/**
- * Format a repeat block: "4x8min @240W / 3min recovery @156W"
- */
-function formatRepeatSegment(
-  seg: WorkoutSegment,
-  sport: string,
-  profile: UserProfileRow | null,
-): string {
-  const repeats = seg.repeats ?? 1;
-  const workSeg = seg.segments?.[0];
-  if (!workSeg) return "";
-
-  // Work portion
-  let workPart: string;
-  if (sport === "swim" && workSeg.distance_meters != null) {
-    const intensity = formatSegmentIntensity(workSeg, sport, profile);
-    workPart = `${repeats}\u00d7${workSeg.distance_meters}m ${intensity}`.trim();
-  } else if (workSeg.duration_minutes != null) {
-    const intensity = formatSegmentIntensity(workSeg, sport, profile);
-    workPart = `${repeats}\u00d7${workSeg.duration_minutes}min ${intensity}`.trim();
-  } else {
-    return "";
-  }
-
-  // Recovery portion
-  if (sport === "swim" && seg.rest_seconds != null) {
-    return `${workPart} / ${seg.rest_seconds}s rest`;
-  }
-  if (seg.recovery) {
-    const recIntensity = formatSegmentIntensity(seg.recovery, sport, profile);
-    if (seg.recovery.duration_minutes != null) {
-      return `${workPart} / ${seg.recovery.duration_minutes}min recovery ${recIntensity}`.trim();
-    }
-  }
-
-  return workPart;
-}
-
-/**
- * Format the planned workout structure as a compact single-line string.
- * Segments joined with " → " for readability.
- * Returns empty string if template is null.
- *
- * Examples:
- * - Bike: Warmup 15min @156W → 4×8min @240W / 3min recovery @156W → Cooldown 10min @156W
- * - Run: Warmup 15min @12.0 km/h (5:00/km) → 2×20min @14.4 km/h (4:10/km) / 3min recovery @11.2 km/h (5:21/km) → Cooldown 10min @11.2 km/h (5:21/km)
- * - Swim: Warmup 300m slow pace → 10×100m medium pace / 20s rest → Cooldown 200m slow pace
- */
-function formatPlannedWorkout(
-  template: WorkoutTemplate,
-  sport: string,
-  profile: UserProfileRow | null,
-): string {
-  if (!template?.segments?.length) return "";
-
-  const parts = template.segments.map((seg) => {
-    if (seg.repeats != null && seg.repeats > 1) {
-      return formatRepeatSegment(seg, sport, profile);
-    }
-    return formatSingleSegment(seg, sport, profile);
-  }).filter(Boolean);
-
-  return parts.join(" \u2192 ");
-}
-
 // ── Main handler ──────────────────────────────────────────────────────────────
 
 serve(async (req, { db, userId }) => {
@@ -376,7 +235,7 @@ serve(async (req, { db, userId }) => {
   const { data: sessionData, error: sessionFetchError } = await db
     .from("plan_sessions")
     .select(
-      "id,day,sport,type,duration_minutes,matched_workout_id,feedback,order_in_day,week_id,template_id,plan_weeks!inner(id,phase,is_recovery,week_number,start_date,plan_id,training_plans!inner(user_id))",
+      "id,day,sport,type,duration_minutes,matched_workout_id,feedback,order_in_day,week_id,template_id,structure,plan_weeks!inner(id,phase,is_recovery,week_number,start_date,plan_id,training_plans!inner(user_id))",
     )
     .eq("id", planSessionId).eq("plan_weeks.training_plans.user_id", userId).single();
   if (sessionFetchError || !sessionData) return jsonResponse({ error: "Session not found" }, 404);
@@ -405,11 +264,13 @@ serve(async (req, { db, userId }) => {
     db.from("users").select(
       "timezone,race_objective,race_date,experience_years,vma,css_seconds_per100m,ftp",
     ).eq("id", userId).single(),
-    db.from("plan_sessions").select("id,day,sport,type,duration_minutes,matched_workout_id,order_in_day")
+    db.from("plan_sessions").select(
+      "id,day,sport,type,duration_minutes,matched_workout_id,order_in_day",
+    )
       .eq("week_id", session.week_id),
     activityLaps(db, [activityId]),
     activitySegments(db, [activityId]),
-    fetchWorkoutLibrary(),
+    session.structure?.segments?.length ? null : fetchWorkoutLibrary(),
   ]);
   const profile = profileResult.data as UserProfileRow | null;
   const weekSessions = weekResult.data ?? [];
@@ -419,9 +280,11 @@ serve(async (req, { db, userId }) => {
   const splits = useSegments
     ? formatRecordedSegments(segmentsResult.data, session.sport, { vma: profile?.vma })
     : formatLaps(lapsResult.data ?? [], session.sport);
-  // Look up planned workout template (if assigned)
-  const template = session.template_id ? workoutLibrary.get(session.template_id) ?? null : null;
-  const plannedWorkout = template ? formatPlannedWorkout(template, session.sport, profile) : "";
+  const template = session.template_id ? workoutLibrary?.get(session.template_id) : undefined;
+  const planned = session.structure?.segments?.length
+    ? session.structure
+    : template && materialize(template);
+  const plannedWorkout = planned ? formatPlannedWorkout(planned, session.sport, profile ?? {}) : "";
 
   // Build the rendered prompt
   const today = new Date(localDate(profile?.timezone));

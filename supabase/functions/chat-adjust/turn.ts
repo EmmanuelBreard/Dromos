@@ -209,7 +209,9 @@ export function coachTurn({
 
   async function run(output: CoachOutput) {
     const deadline = new AbortController();
-    const timeout = setTimeout(() => deadline.abort(), 115000);
+    const budgetMs = 115_000;
+    const expires = Date.now() + budgetMs;
+    const timeout = setTimeout(() => deadline.abort(), budgetMs);
     const modelSignal = AbortSignal.any([output.signal, deadline.signal]);
     let updates: Profile = {};
     let proposal: Proposal | null = null;
@@ -219,9 +221,9 @@ export function coachTurn({
       output.text(delta);
     }
 
-    async function model(kind: Kind | null, data: Profile) {
+    async function model(kind: Kind | null, data: Profile, repair?: History) {
       try {
-        return await streamModel(kind, data);
+        return await streamModel(kind, data, repair);
       } catch (error) {
         // Transport and stream errors may contain private upstream text.
         if (error instanceof Error && error.name === "Error") throw new Error("Coach unavailable");
@@ -229,12 +231,12 @@ export function coachTurn({
       }
     }
 
-    async function streamModel(kind: Kind | null, data: Profile) {
+    async function streamModel(kind: Kind | null, data: Profile, repair?: History) {
       const name = kind ? ASTRA_MODEL : LUNA_MODEL;
       const start = Date.now();
       const response = await completion({
         model: name,
-        reasoning_effort: kind ? ASTRA_REASONING_EFFORT : "none",
+        reasoning_effort: repair ? "medium" : kind ? ASTRA_REASONING_EFFORT : "none",
         max_completion_tokens: kind ? 32768 : 4096,
         stream: true,
         stream_options: { include_usage: true },
@@ -248,6 +250,7 @@ export function coachTurn({
           { role: "user", content: JSON.stringify(data) },
           ...orderedHistory,
           { role: "user", content: intake ? "Open the first-plan intake." : message },
+          ...(repair ?? []),
         ],
       }, modelSignal);
       if (!response.ok || !response.body) {
@@ -259,6 +262,7 @@ export function coachTurn({
         signal: modelSignal,
         onEscalate: kind ? undefined : output.preparing,
         onText(delta) {
+          if (repair) return; // The first reply has already streamed.
           emit(separator + delta);
           separator = "";
         },
@@ -323,7 +327,7 @@ export function coachTurn({
         maxDurationBySport,
         referencedIds: existing.map((s) => s.template_id),
       });
-      const result = await model(resolvedKind, {
+      const data = {
         task: resolvedKind,
         today,
         profile,
@@ -333,11 +337,21 @@ export function coachTurn({
         calendar_grid: editPlan ? editGrid(editPlan, today, raceDate, raceObjective) : grid,
         template_legend: templateLegend,
         templates: templates.map(summarizeTemplate),
-      });
+      };
       const catalog = new Map(templates.map((t) => [t.template_id, t]));
-      const options = { availability: profile, warn: (line: string) => logger.warn(line) };
-      proposal = grid
-        ? expandCompactPlan(result.raw, {
+      const options = {
+        availability: profile,
+        metrics: data.metrics,
+        warn: (line: string) => logger.warn(line),
+      };
+      function validate(raw: Profile) {
+        if (!grid) {
+          if ((raw.proposal as { kind?: string } | null)?.kind !== "modify_sessions") {
+            throw new Error("Expected modify_sessions");
+          }
+          return validateProposal(raw.proposal, active, today, catalog, protectedSessions, options);
+        }
+        return expandCompactPlan(raw, {
           grid,
           raceDate,
           raceObjective,
@@ -345,8 +359,27 @@ export function coachTurn({
           today,
           lib: catalog,
           ...options,
-        })
-        : validateProposal(result.raw.proposal, active, today, catalog, protectedSessions, options);
+        });
+      }
+      const result = await model(resolvedKind, data);
+      try {
+        proposal = validate(result.raw);
+      } catch (error) {
+        if (modelSignal.aborted || expires - Date.now() < 25_000 || !(error instanceof Error)) {
+          throw error;
+        }
+        const path = typeof error.cause === "string" ? error.cause + ": " : "";
+        const repaired = await model(resolvedKind, data, [
+          { role: "assistant", content: JSON.stringify(result.raw) },
+          {
+            role: "user",
+            content:
+              "Repair this validation error (zero-based indices). Return complete corrected JSON, keeping the reply unchanged.\n" +
+              path + error.message,
+          },
+        ]);
+        proposal = validate(repaired.raw);
+      }
     }
 
     try {
@@ -370,6 +403,8 @@ export function coachTurn({
           if (!active || intake) throw new Error("Unexpected proposal");
           proposal = validateProposal(luna.raw.proposal, active, today, lib, protectedSessions, {
             luna: true,
+            availability: { ...context.profile, ...updates },
+            warn: (line) => logger.warn(line),
           });
         } else if (!intake && (requiredKind || replyPromisesProposal(reply))) {
           await planWithAstra(active ? "modify_sessions" : "create_plan");

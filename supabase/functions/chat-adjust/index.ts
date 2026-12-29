@@ -1,5 +1,5 @@
 import { completion, json, localDate, rateLimit, serve } from "../_shared/coach-api.ts";
-import { addDays, library, sessionDate } from "../_shared/plan-validation.ts";
+import { addDays, library, sessionDate, summarizeStructure } from "../_shared/plan-validation.ts";
 import {
   laps,
   runQualityEvidence,
@@ -26,7 +26,7 @@ serve(async (req, { db, userId, url }) => {
       "timezone,race_objective,race_date,time_objective_minutes,preferred_hard_days,vma,ftp,css_seconds_per100m,max_hr,experience_years,current_weekly_hours,swim_days,bike_days,run_days,mon_duration,tue_duration,wed_duration,thu_duration,fri_duration,sat_duration,sun_duration",
     ).eq("id", userId).single(),
     db.from("training_plans").select(
-      "status,updated_at,start_date,race_date,race_objective,total_weeks,plan_weeks(week_number,start_date,phase,is_recovery,plan_sessions(id,day,sport,type,template_id,duration_minutes,notes,matched_workout_id,matched_activity_id,feedback))",
+      "status,updated_at,start_date,race_date,race_objective,total_weeks,plan_weeks(week_number,start_date,phase,is_recovery,plan_sessions(id,day,sport,type,template_id,structure,duration_minutes,notes,matched_workout_id,matched_activity_id,feedback))",
     ).eq("user_id", userId).maybeSingle(),
     db.from("chat_messages").select("role,content").eq("user_id", userId).eq("coach_turn", true)
       .order("created_at", { ascending: false }).limit(40),
@@ -42,7 +42,7 @@ serve(async (req, { db, userId, url }) => {
     ...plan,
     plan_weeks: plan.plan_weeks.map((w) => ({
       ...w,
-      plan_sessions: w.plan_sessions.map(({ matched_activity_id, feedback, ...s }) => {
+      plan_sessions: w.plan_sessions.map(({ matched_activity_id, feedback, structure, ...s }) => {
         const date = sessionDate(w.start_date, s.day);
         if (matched_activity_id || feedback) protectedSessions.add(s.id);
         const completed = !!s.matched_workout_id ||
@@ -56,7 +56,10 @@ serve(async (req, { db, userId, url }) => {
           date,
           completed,
           protected: protectedSessions.has(s.id),
-          segments: nearToday ? lib.get(s.template_id)?.segments : undefined,
+          segments: nearToday ? (structure?.segments ?? lib.get(s.template_id)?.segments) : undefined,
+          structure_summary: s.template_id.startsWith("CUSTOM_") && structure?.segments?.length
+            ? summarizeStructure(structure, s.sport, profile.data)
+            : undefined,
         };
       }),
     })),
@@ -69,7 +72,6 @@ serve(async (req, { db, userId, url }) => {
   const start28 = addDays(today, -27);
   const runIds = new Set(
     activities.filter((a) => a.normalized_sport === "run" && a.start_date_local >= start28)
-      .slice(0, 16)
       .map((a) => a.id),
   );
   const ids = [...new Set([...lapIds, ...runIds])];

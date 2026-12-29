@@ -47,28 +47,16 @@ struct WorkoutGraphView: View {
             VStack(alignment: .leading, spacing: 4) {
                 // Graph bars with tap interaction
                 GeometryReader { geometry in
-                    // Account for HStack spacing in bar width calculations
-                    let totalSpacing = CGFloat(max(0, segments.count - 1)) * 2
-                    let usableWidth = max(0, geometry.size.width - totalSpacing)
-
-                    // Pre-compute bar center x-positions (avoids O(n) reduce inside gesture handler)
-                    let barCenterXs: [CGFloat] = segments.indices.map { i in
-                        let preceding = segments[0..<i].reduce(CGFloat(0)) { acc, seg in
-                            acc + max((seg.durationMinutes / totalDurationMinutes) * usableWidth, 2) + 2
-                        }
-                        let thisWidth = max((segments[i].durationMinutes / totalDurationMinutes) * usableWidth, 2)
-                        return preceding + thisWidth / 2
-                    }
-
-                    HStack(spacing: 2) {
+                    let layout = WorkoutBarLayout(weights: segments.map(\.durationMinutes), width: geometry.size.width)
+                    let barCenterXs = layout.centers
+                    HStack(spacing: layout.spacing) {
                         ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
-                            let barWidth = (segment.durationMinutes / totalDurationMinutes) * usableWidth
                             let effectivePct = effectiveIntensity(for: segment)
                             let barHeight = normalizedHeight(for: effectivePct)
 
                             RoundedRectangle(cornerRadius: 2)
                                 .fill(barColor(for: segment, effectivePct: effectivePct))
-                                .frame(width: max(barWidth, 2), height: barHeight) // Minimum 2pt width for visibility
+                                .frame(width: layout.widths[index], height: barHeight)
                                 .frame(maxHeight: .infinity, alignment: .bottom)
                                 .contentShape(Rectangle()) // Make entire bar tappable
                         }
@@ -178,11 +166,10 @@ struct WorkoutGraphView: View {
         if let distance = segment.distanceMeters {
             return "\(distance)m"
         } else {
-            let minutes = Int(round(segment.durationMinutes))
-            if minutes == 0 {
-                return "\(Int(round(segment.durationMinutes * 60)))s"
-            }
-            return "\(minutes) min"
+            let seconds = Int((segment.durationMinutes * 60).rounded())
+            if seconds < 60 { return "\(seconds)s" }
+            if seconds % 60 != 0 { return String(format: "%d:%02d", seconds / 60, seconds % 60) }
+            return "\(seconds / 60) min"
         }
     }
 

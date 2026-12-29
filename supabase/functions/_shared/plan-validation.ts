@@ -1,6 +1,15 @@
 import { z } from "npm:zod@4.3.6";
-import { materialize, type WorkoutTemplate } from "./materialize-structure.ts";
+import { materialize, type SessionStructure, type WorkoutTemplate } from "./materialize-structure.ts";
 
+import {
+  customDuration,
+  customId,
+  customSession,
+  expandCustom,
+  validateSessionStructure,
+} from "./custom-session.ts";
+import { summarizeStructure } from "./structure-summary.ts";
+import { checkProgression, type ProgressionMetrics, type QualityWeek } from "./progression.ts";
 import {
   addDays,
   buildCalendarGrid,
@@ -12,6 +21,7 @@ import {
   mondayOf,
   type Profile,
 } from "./planner-context.ts";
+export { checkProgression, summarizeStructure, validateSessionStructure };
 export { addDays, days, type Library } from "./planner-context.ts";
 
 const day = z.enum(days);
@@ -65,11 +75,14 @@ const importProfile = z.strictObject({
   race_objective: objective,
   race_date: z.iso.date(),
 }).partial();
+// Only internal expanded plans can carry structure. Keep the public model schemas strict.
+const expandedSession = session.extend({ structure: z.unknown().optional() });
+const expandedWeek = week.extend({ sessions: z.array(expandedSession).max(14) });
 export const importBody = z.object({
   plan,
   weeks: z.array(week.extend({
     notes: notes.optional(),
-    sessions: z.array(session.extend({ notes: notes.optional() })).max(14),
+    sessions: z.array(expandedSession.extend({ notes: notes.optional() })).max(14),
   })).min(1).max(60),
   profile_updates: importProfile.nullish(),
   replace: z.boolean().optional(),
@@ -103,6 +116,21 @@ const modifySessions = z.strictObject({
   operations: z.array(operation).min(1).max(50),
 });
 const smallEdit = modifySessions.extend({ operations: z.array(operation).min(1).max(4) });
+const customFields = { custom: customSession, notes: z.string().max(80).nullable() };
+const astraOperation = z.union([
+  ...operation.options,
+  z.strictObject({ session_id, op: z.literal("update"), ...customFields }),
+  z.strictObject({
+    week_number: weekNumber,
+    op: z.literal("add"),
+    day,
+    is_brick: z.boolean(),
+    ...customFields,
+  }),
+]);
+const astraModify = modifySessions.extend({ operations: z.array(astraOperation).min(1).max(50) });
+const expandedCreate = createPlan.extend({ weeks: z.array(expandedWeek).min(1).max(60) });
+const expandedProposal = z.discriminatedUnion("kind", [expandedCreate, astraModify]);
 const proposal = z.union([createPlan, modifySessions]);
 type ProposalKind = z.infer<typeof proposal>["kind"];
 
@@ -143,18 +171,21 @@ function format(name: string, output: z.ZodType) {
     },
   };
 }
+const placement = {
+  d: integer.min(0).max(6),
+  b: z.boolean(),
+  n: z.string().max(80).nullable(),
+};
 const compactPlan = z.strictObject({
   reply: z.string().min(1),
   summary,
   weeks: z.array(z.strictObject({
     phase,
     is_recovery: z.boolean(),
-    sessions: z.array(z.strictObject({
-      d: integer.min(0).max(6),
-      t: fields.template_id,
-      b: z.boolean(),
-      n: z.string().max(80).nullable(),
-    })).max(14),
+    sessions: z.array(z.union([
+      z.strictObject({ t: fields.template_id, ...placement }),
+      customSession.extend(placement),
+    ])).max(14),
   })).min(1).max(60),
 });
 export const astraCreatePlanFormat = format("astra_create_plan", compactPlan);
@@ -162,7 +193,7 @@ export const astraModifyFormat = format(
   "astra_modify_sessions",
   z.strictObject({
     reply: z.string(),
-    proposal: modifySessions,
+    proposal: astraModify,
   }),
 );
 export const lunaResponseFormat = format(
@@ -278,7 +309,7 @@ export async function library(url: string): Promise<Library> {
   return map;
 }
 
-function structure(
+function templateStructure(
   lib: Library,
   s: { template_id: string; sport: string; duration_minutes: number; type: string },
   coach = true,
@@ -299,18 +330,46 @@ export function sessionDate(start: string, name: string) {
   return addDays(mondayOf(start), days.indexOf(day.parse(name)));
 }
 
-interface ValidationOptions {
-  availability?: Profile;
-  warn?: (message: string) => void;
+// Keep the validation message safe for logs and the JSON path available for Astra.
+function atPath<T>(path: string, validate: () => T): T {
+  try {
+    return validate();
+  } catch (error) {
+    if (error instanceof Error && !error.cause) error.cause = path;
+    throw error;
+  }
 }
 
-type QualityWeek = {
-  week_number: number;
-  start_date: string;
-  is_recovery: boolean;
-  phase: string;
-  sessions: { day: string; type: string; sport: string; duration_minutes: number }[];
-};
+function resolveSession(
+  lib: Library,
+  s: {
+    sport: string;
+    type: string;
+    template_id: string;
+    duration_minutes: number;
+    structure?: unknown;
+  },
+  profile: Profile = {},
+  coach = true,
+) {
+  if (s.structure === undefined) {
+    return { structure: templateStructure(lib, s, coach), duration_minutes: s.duration_minutes };
+  }
+  if (!coach || lib.has(s.template_id) || s.template_id !== customId(s.sport, s.type, s.structure)) {
+    throw new Error("Invalid custom template ID");
+  }
+  const canonical = validateSessionStructure(s.structure, s.sport, profile, s.type);
+  return {
+    structure: canonical,
+    duration_minutes: customDuration(canonical, s.sport, profile, s.duration_minutes),
+  };
+}
+
+interface ValidationOptions {
+  availability?: Profile;
+  metrics?: ProgressionMetrics;
+  warn?: (message: string) => void;
+}
 
 export function checkPreferredHardDays(
   weeks: QualityWeek[],
@@ -346,34 +405,51 @@ export function checkPreferredHardDays(
 function checkAvailability(
   weeks: QualityWeek[],
   { availability, warn = console.warn }: ValidationOptions,
-  changed?: Set<QualityWeek["sessions"][number]>,
+  changed?: Map<QualityWeek["sessions"][number], number>,
 ) {
   if (!availability) return;
+  // Custom sessions bypass catalog filtering. Once the athlete supplies sport
+  // days, an omitted sport has no available days either.
+  const scheduledSports = ["run", "bike", "swim"];
+  const hasDays = scheduledSports.some((sport) => Array.isArray(availability[sport + "_days"]));
   for (const w of weeks) {
     const used = new Map<string, number>();
-    for (const s of w.sessions) {
+    for (const [i, s] of w.sessions.entries()) {
       if (s.type === "Race") continue;
       const total = (used.get(s.day) ?? 0) + s.duration_minutes;
       used.set(s.day, total);
       // Edits append incoming sessions after unchanged bookings. Count existing
       // minutes without revalidating historic exceptions to availability.
       if (changed && !changed.has(s)) continue;
+      const path = changed
+        ? `operations[${changed.get(s)}]`
+        : `weeks[${w.week_number - 1}].sessions[${i}]`;
       const available = availability[s.sport + "_days"];
-      if (Array.isArray(available) && !available.includes(s.day)) {
-        throw new Error("Unavailable sport day");
+      if (
+        hasDays && scheduledSports.includes(s.sport) &&
+        (!Array.isArray(available) || !available.includes(s.day))
+      ) {
+        throw new Error("Unavailable sport day", { cause: path });
       }
       const cap = dailyCap(availability, s.day);
-      if (cap != null && total > cap) throw new Error("Daily cap exceeded");
+      if (cap != null && total > cap) throw new Error("Daily cap exceeded", { cause: path });
     }
   }
   const preferred = availability.preferred_hard_days;
   if (Array.isArray(preferred)) {
     const missed = checkPreferredHardDays(weeks, preferred, availability);
-    if (missed.length) warn(JSON.stringify({ event: "coach-preferred-hard-day-missed", weeks: missed }));
+    if (missed.length) {
+      warn(JSON.stringify({ event: "coach-preferred-hard-day-missed", weeks: missed }));
+    }
   }
 }
 
-export function preparePlan(input: unknown, lib: Library, today?: string, opts: ValidationOptions = {}) {
+export function preparePlan(
+  input: unknown,
+  lib: Library,
+  today?: string,
+  opts: ValidationOptions = {},
+) {
   const body = importBody.parse(input);
   const { plan, weeks } = body;
   if (plan.total_weeks !== weeks.length) throw new Error("Incorrect week count");
@@ -389,23 +465,29 @@ export function preparePlan(input: unknown, lib: Library, today?: string, opts: 
     if (grid && w.start_date !== grid.weeks[i].start_date) throw new Error("Invalid week date");
     return {
       ...w,
-      sessions: w.sessions.map((s) => {
-        if (grid) {
-          const date = sessionDate(w.start_date, s.day);
-          if (date < plan.start_date || date > plan.race_date) throw new Error("Session outside plan");
-          if (s.type === "Race" || s.sport === "race" || date === plan.race_date) {
-            if (
-              s.type !== "Race" || s.sport !== "race" || date !== plan.race_date ||
-              s.template_id !== grid.expected_race_template_id
-            ) throw new Error("Invalid race session");
-            races++;
+      sessions: w.sessions.map((s, j) =>
+        atPath(`weeks[${i}].sessions[${j}]`, () => {
+          if (grid) {
+            const date = sessionDate(w.start_date, s.day);
+            if (date < plan.start_date || date > plan.race_date) {
+              throw new Error("Session outside plan");
+            }
+            if (s.type === "Race" || s.sport === "race" || date === plan.race_date) {
+              if (
+                s.type !== "Race" || s.sport !== "race" || date !== plan.race_date ||
+                s.template_id !== grid.expected_race_template_id
+              ) throw new Error("Invalid race session");
+              if (++races > 1) throw new Error("Expected one race");
+            }
           }
-        }
-        return { ...s, structure: structure(lib, s, !!grid) };
-      }),
+          return { ...s, ...resolveSession(lib, s, opts.availability, !!grid) };
+        })
+      ),
     };
   });
-  if (grid && races !== 1) throw new Error("Expected one race");
+  if (grid && races !== 1) {
+    throw new Error("Expected one race", { cause: `weeks[${weeks.length - 1}]` });
+  }
   if (grid) checkAvailability(ready, opts);
   return { ...body, weeks: ready };
 }
@@ -429,27 +511,33 @@ export function expandCompactPlan(
     throw new Error("Grid does not match race");
   }
   const parsed = compactPlan.parse(compact);
-  if (parsed.weeks.length !== grid.weeks.length) throw new Error("Incorrect week count");
+  if (parsed.weeks.length !== grid.weeks.length) {
+    throw new Error("Incorrect week count", {
+      cause: `weeks[${Math.min(parsed.weeks.length, grid.weeks.length)}]`,
+    });
+  }
   const weeks = parsed.weeks.map((w, i) => {
     const { week_number, start_date, allowed_days } = grid.weeks[i];
     const used = new Map<number, number>();
-    const sessions = w.sessions.map(({ d, t, b, n }) => {
-      if (!allowed_days.includes(d)) throw new Error("Day outside calendar");
-      const template = lib.get(t);
-      if (!template) throw new Error("Unknown template");
-      const order_in_day = used.get(d) ?? 0;
-      used.set(d, order_in_day + 1);
-      return {
-        day: days[d],
-        template_id: t,
-        sport: template.sport,
-        type: classifyTemplate(t, template.sport),
-        duration_minutes: template.duration_minutes,
-        is_brick: b,
-        order_in_day,
-        notes: n,
-      };
-    });
+    const sessions = w.sessions.map((entry, j) =>
+      atPath(`weeks[${i}].sessions[${j}]`, () => {
+        const { d, b, n } = entry;
+        if (!allowed_days.includes(d)) throw new Error("Day outside calendar");
+        const order_in_day = used.get(d) ?? 0;
+        used.set(d, order_in_day + 1);
+        const slot = { day: days[d], is_brick: b, order_in_day, notes: n };
+        if (!("t" in entry)) return { ...slot, ...expandCustom(entry) };
+        const template = lib.get(entry.t);
+        if (!template) throw new Error("Unknown template");
+        return {
+          ...slot,
+          template_id: entry.t,
+          sport: template.sport,
+          type: classifyTemplate(entry.t, template.sport),
+          duration_minutes: template.duration_minutes,
+        };
+      })
+    );
     return {
       week_number,
       start_date,
@@ -489,6 +577,8 @@ export interface Scheduled {
   template_id: string;
   duration_minutes: number;
   notes: string | null;
+  structure?: SessionStructure | null;
+  structure_summary?: string;
   matched_workout_id: string | null;
   completed: boolean;
 }
@@ -531,10 +621,21 @@ function label(
     sport: string;
     type: string;
     duration_minutes: number;
+    template_id: string;
     notes?: string | null;
+    structure?: SessionStructure | null;
+    structure_summary?: string;
   },
+  lib: Library,
+  profile?: Profile,
 ) {
-  return `${date} · ${s.sport} ${s.type} · ${s.duration_minutes} min${s.notes ? " · " + s.notes : ""}`;
+  let detail = s.notes || s.structure_summary;
+  if (!detail) {
+    const template = s.structure ? undefined : lib.get(s.template_id);
+    const structure = s.structure ?? (template && materialize(template));
+    if (structure) detail = summarizeStructure(structure, s.sport, profile);
+  }
+  return `${date} · ${s.sport} ${s.type} · ${s.duration_minutes} min${detail ? " · " + detail : ""}`;
 }
 
 export function validateProposal(
@@ -545,7 +646,7 @@ export function validateProposal(
   protectedSessions = new Set<string>(),
   opts: ValidationOptions & { luna?: boolean } = {},
 ) {
-  const p = opts.luna ? smallEdit.parse(raw) : proposal.parse(raw);
+  const p = opts.luna ? smallEdit.parse(raw) : expandedProposal.parse(raw);
   if (!p.summary.trim()) throw new Error("Missing summary");
   const base = { kind: p.kind, summary: p.summary, base_plan_updated_at: current?.updated_at ?? null };
   const changes: Array<{ before: string | null; after: string | null }> = [];
@@ -558,9 +659,15 @@ export function validateProposal(
       throw new Error("Plan unavailable for replacement");
     }
     const { plan, weeks } = preparePlan(p, lib, today, opts);
+    if (opts.metrics) {
+      checkProgression(weeks, opts.metrics, opts.availability ?? {}, plan.race_objective, opts.warn);
+    }
     for (const w of weeks) {
       for (const s of w.sessions) {
-        changes.push({ before: null, after: label(sessionDate(w.start_date, s.day), s) });
+        changes.push({
+          before: null,
+          after: label(sessionDate(w.start_date, s.day), s, lib, opts.availability),
+        });
       }
     }
     return { ...base, changes, payload: { plan, weeks } };
@@ -569,9 +676,14 @@ export function validateProposal(
   const touched = new Set<string>();
   const raceDate = current.race_date?.slice(0, 10);
   const placed: Array<
-    { date: string; session: QualityWeek["sessions"][number] & { template_id: string } }
+    {
+      date: string;
+      session: QualityWeek["sessions"][number] & { template_id: string; structure_summary?: string };
+    }
   > = [];
-  function place(date: string, session: typeof placed[number]["session"]) {
+  const changed = new Map<QualityWeek["sessions"][number], number>();
+  function place(date: string, session: typeof placed[number]["session"], index: number) {
+    changed.set(session, index);
     if (raceDate && raceDate >= today) {
       if (date > raceDate) throw new Error("After race date");
       if (date === raceDate || session.type === "Race" || session.sport === "race") {
@@ -583,7 +695,7 @@ export function validateProposal(
       }
     }
     placed.push({ date, session });
-    return label(date, session);
+    return label(date, session, lib, opts.availability);
   }
   const destination = (number: number, day: string) => {
     const week = current.plan_weeks.find((w) => w.week_number === number);
@@ -594,32 +706,51 @@ export function validateProposal(
     }
     return date;
   };
-  const operations = p.operations.map((op) => {
-    if (op.op === "add") {
-      changes.push({ before: null, after: place(destination(op.week_number, op.day), op) });
-      return { ...op, structure: structure(lib, op) };
-    }
-    const week = current.plan_weeks.find((w) => w.plan_sessions.some((s) => s.id === op.session_id));
-    const s = week?.plan_sessions.find((s) => s.id === op.session_id);
-    if (
-      !s || !week || protectedSessions.has(s.id) || s.completed || s.matched_workout_id ||
-      touched.has(s.id)
-    ) throw new Error("Session unavailable");
-    touched.add(s.id);
-    const date = destination(week.week_number, s.day);
-    const before = label(date, s);
-    if (op.op === "update") {
-      const updated = { ...s, ...op };
-      changes.push({ before, after: place(date, updated) });
-      return { ...op, structure: structure(lib, updated) };
-    }
-    const after = op.op === "move"
-      ? place(destination(op.to_week_number, op.to_day), { ...s, day: op.to_day })
-      : null;
-    if (before === after) throw new Error("No change");
-    changes.push({ before, after });
-    return op;
-  });
+  const operations = p.operations.map((op, index) =>
+    atPath(`operations[${index}]`, () => {
+      if (op.op === "add") {
+        const { week_number, day, is_brick, notes } = op;
+        const fields = "custom" in op
+          ? { op: op.op, week_number, day, is_brick, notes, ...expandCustom(op.custom) }
+          : op;
+        const add = { ...fields, ...resolveSession(lib, fields, opts.availability) };
+        changes.push({ before: null, after: place(destination(week_number, day), add, index) });
+        return add;
+      }
+      const week = current.plan_weeks.find((w) => w.plan_sessions.some((s) => s.id === op.session_id));
+      const s = week?.plan_sessions.find((s) => s.id === op.session_id);
+      if (
+        !s || !week || protectedSessions.has(s.id) || s.completed || s.matched_workout_id ||
+        touched.has(s.id)
+      ) throw new Error("Session unavailable");
+      touched.add(s.id);
+      const date = destination(week.week_number, s.day);
+      const before = label(date, s, lib, opts.availability);
+      if (op.op === "update") {
+        const fields = "custom" in op ? expandCustom(op.custom) : { ...op, sport: s.sport };
+        if (fields.sport !== s.sport) throw new Error("Cannot change sport on update");
+        const update = {
+          op: op.op,
+          session_id: op.session_id,
+          notes: op.notes,
+          type: fields.type,
+          template_id: fields.template_id,
+          ...resolveSession(lib, fields, opts.availability),
+        };
+        changes.push({
+          before,
+          after: place(date, { ...s, ...update, structure_summary: undefined }, index),
+        });
+        return update;
+      }
+      const after = op.op === "move"
+        ? place(destination(op.to_week_number, op.to_day), { ...s, day: op.to_day }, index)
+        : null;
+      if (before === after) throw new Error("No change");
+      changes.push({ before, after });
+      return op;
+    })
+  );
   // Validate the final race day, independent of remove/add operation order.
   // Legacy plans without a race session can still receive unrelated edits.
   if (raceDate && raceDate >= today) {
@@ -648,7 +779,7 @@ export function validateProposal(
         ],
       });
     }
-    checkAvailability(projected, opts, new Set(placed.map((entry) => entry.session)));
+    checkAvailability(projected, opts, changed);
   }
   return { ...base, changes, payload: { operations } };
 }

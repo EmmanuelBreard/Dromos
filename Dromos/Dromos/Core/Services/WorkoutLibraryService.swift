@@ -535,11 +535,13 @@ final class WorkoutLibraryService {
         return generateStepSummaries(segments: template.segments, sport: session.sport, ftp: ftp, vma: vma, css: css)
     }
 
-    /// Returns false for simple swims (1 leaf segment, no repeats) — show distance only.
+    /// Library swims with a single distance step only need the distance subtitle.
     /// Uses session.structure if present, else falls back to template lookup.
     func shouldShowWorkoutSteps(for session: PlanSession) -> Bool {
         guard session.sport.lowercased() == "swim" else { return true }
         if let structure = session.structure {
+            // A custom single swim can prescribe a time or pace that the subtitle omits.
+            if session.templateId.hasPrefix("CUSTOM_") { return !structure.segments.isEmpty }
             return !(structure.segments.count == 1 && structure.segments.first?.repeats == nil)
         }
         guard let template = templates[session.templateId] else { return false }
@@ -618,6 +620,44 @@ final class WorkoutLibraryService {
         return out
     }
 
+    private func estimatedMinutes(
+        for seg: StructureSegment, sport: String, vma: Double?, css: Int?
+    ) -> Double {
+        guard let distance = seg.distanceMeters else { return 0 }
+        let km = Double(distance) / 1000
+        switch sport.lowercased() {
+        case "run":
+            if case let .pacePerKm(value)? = seg.target,
+               let seconds = paceStringToSeconds(value), seconds > 0 {
+                return km * Double(seconds) / 60
+            }
+            guard let vma, vma > 0 else { return km * 5 }
+            var fraction = 0.75
+            if case let .vmaPct(value, min, max)? = seg.target,
+               let pct = forPctMid(value: value, min: min, max: max), pct > 0 {
+                fraction = pct / 100
+            }
+            return km * 60 / (vma * fraction)
+        case "bike":
+            return km * 2
+        case "swim":
+            let hundreds = Double(distance) / 100
+            if case let .pacePerHundredM(value)? = seg.target,
+               let seconds = paceStringToSeconds(value), seconds > 0 {
+                return hundreds * Double(seconds) / 60
+            }
+            guard let css, css > 0 else { return hundreds * 1.5 }
+            var seconds = Double(css)
+            if case let .cssPct(value, min, max)? = seg.target,
+               let pct = forPctMid(value: value, min: min, max: max), pct > 0 {
+                seconds *= 100 / pct
+            }
+            return hundreds * seconds / 60
+        default:
+            return 0
+        }
+    }
+
     private func makeFlatSegment(
         from seg: StructureSegment,
         isRecovery: Bool,
@@ -627,11 +667,7 @@ final class WorkoutLibraryService {
         css: Int?,
         maxHr: Int?
     ) -> FlatSegment {
-        // Duration in minutes — prefer duration_minutes; fall back to estimate from distance for swim
-        var dur: Double = seg.durationMinutes ?? 0
-        if dur == 0, let distance = seg.distanceMeters {
-            dur = Double(distance) / 100.0 * 1.5
-        }
+        let dur = seg.durationMinutes ?? estimatedMinutes(for: seg, sport: sport, vma: vma, css: css)
         let intensity = intensityPct(
             for: seg.target, sport: sport,
             ftp: ftp, vma: vma, css: css, maxHr: maxHr
@@ -825,15 +861,15 @@ final class WorkoutLibraryService {
                 let km = Double(distance) / 1000.0
                 return km.truncatingRemainder(dividingBy: 1) == 0
                     ? "\(Int(km)) km"
-                    : String(format: "%.1f km", km)
+                    : "\(km) km"
             }
             return "\(distance)m"
         }
         if let mins = seg.durationMinutes {
-            // Render integer minutes when possible (5'); else with decimal (5.5')
-            let intMins = Int(mins)
-            if Double(intMins) == mins { return "\(intMins)'" }
-            return String(format: "%.1f'", mins)
+            let seconds = Int((mins * 60).rounded())
+            if seconds % 60 == 0 { return "\(seconds / 60)'" }
+            if seconds < 60 { return "\(seconds)s" }
+            return secondsToMinSec(Double(seconds))
         }
         return "?"
     }
@@ -1104,10 +1140,7 @@ final class WorkoutLibraryService {
     /// km/h → "5:30" pace. Same shape as `speedToPace` but without the `/km` suffix.
     private func speedToPaceShort(_ speed: Double) -> String {
         guard speed > 0 else { return "?:??" }
-        let minutesPerKm = 60.0 / speed
-        let m = Int(minutesPerKm)
-        let s = Int((minutesPerKm - Double(m)) * 60.0)
-        return String(format: "%d:%02d", m, s)
+        return secondsToMinSec(3600 / speed)
     }
 
     /// Total seconds → "1:38" minute:second.
