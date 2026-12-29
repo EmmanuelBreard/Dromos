@@ -82,8 +82,8 @@ final class StructureRenderSnapshotTests: XCTestCase {
                 WorkoutSegment(label: "warmup", distanceMeters: 400, pace: "slow"),
                 WorkoutSegment(
                     label: "repeat",
-                    repeats: 10,
                     restSeconds: 15,
+                    repeats: 10,
                     segments: [
                         WorkoutSegment(label: "work", distanceMeters: 100, pace: "quick")
                     ]
@@ -105,8 +105,8 @@ final class StructureRenderSnapshotTests: XCTestCase {
                     segments: [
                         WorkoutSegment(
                             label: "repeat",
-                            repeats: 4,
                             restSeconds: 15,
+                            repeats: 4,
                             segments: [
                                 WorkoutSegment(label: "work", distanceMeters: 100, pace: "medium")
                             ]
