@@ -77,6 +77,20 @@ BEGIN
   SELECT ps.id, tp.updated_at INTO STRICT s,version FROM public.plan_sessions ps JOIN public.plan_weeks pw
     ON pw.id=ps.week_id JOIN public.training_plans tp ON tp.id=pw.plan_id WHERE tp.user_id=uid;
   SELECT id INTO plan_id FROM public.training_plans WHERE user_id = uid;
+  -- Revising a pending replacement leaves the live plan intact until Apply.
+  payload := payload || jsonb_build_object('base_plan_updated_at',version);
+  earlier := (public.save_coach_turn(uid,'rebuild','test','{}',payload)->>'proposal_id')::uuid;
+  payload := jsonb_set(payload,'{payload,weeks,0,sessions,0,duration_minutes}','45');
+  pid := (public.save_coach_turn(uid,'too easy','test','{}',payload)->>'proposal_id')::uuid;
+  ASSERT (SELECT status FROM public.plan_proposals WHERE id=earlier) = 'superseded';
+  ASSERT (SELECT duration_minutes FROM public.plan_sessions WHERE id=s) = 30;
+  PERFORM public.apply_plan_proposal(uid,pid);
+  ASSERT NOT EXISTS (SELECT FROM public.training_plans WHERE id=plan_id);
+  ASSERT EXISTS (SELECT FROM public.plan_sessions ps JOIN public.plan_weeks pw ON pw.id=ps.week_id
+    JOIN public.training_plans tp ON tp.id=pw.plan_id WHERE tp.user_id=uid AND ps.duration_minutes=45);
+  PERFORM public.apply_plan_proposal(uid,pid,'undo');
+  ASSERT (SELECT duration_minutes FROM public.plan_sessions WHERE id=s) = 30;
+
   INSERT INTO public.plan_weeks(plan_id,week_number,phase,start_date)
     VALUES (plan_id,2,'Base',d-35) RETURNING id INTO old_week;
   INSERT INTO public.plan_sessions(week_id,day,sport,type,template_id,duration_minutes)

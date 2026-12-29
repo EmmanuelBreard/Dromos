@@ -148,9 +148,8 @@ export function isPlanningReady(
   return !missingEssentials(profile, baseline, history, today, false).length;
 }
 
-function editGrid(plan: PlanContext, today: string) {
+function editGrid(plan: PlanContext, today: string, raceDate: string, raceObjective: string) {
   // Retain original week numbers, including for legacy midweek plans.
-  const raceDate = plan.race_date?.slice(0, 10);
   const weeks = plan.plan_weeks.map(({ week_number, start_date }) => ({
     week_number,
     start_date,
@@ -164,12 +163,12 @@ function editGrid(plan: PlanContext, today: string) {
   const raceDay = raceDate ? (new Date(raceDate).getUTCDay() + 6) % 7 : undefined;
   return {
     weeks,
-    race_date: raceDate,
+    race_date: raceDate || undefined,
     race_day_index: raceDay,
     race_week_number: raceDay === undefined
       ? undefined
       : weeks.find((w) => sessionDate(w.start_date, days[raceDay]) === raceDate)?.week_number,
-    expected_race_template_id: expectedRaceTemplateId(plan.race_objective ?? ""),
+    expected_race_template_id: expectedRaceTemplateId(raceObjective),
   };
 }
 
@@ -278,13 +277,25 @@ export function coachTurn({
     }
 
     async function planWithAstra(kind: Kind) {
-      if (intake || (kind === "modify_sessions") !== !!active) throw new Error("Unexpected escalation");
+      if (intake) throw new Error("Unexpected escalation");
+      // An unapplied proposal has no persisted sessions to edit.
+      const editPlan = kind === "modify_sessions" ? active : null;
+      const resolvedKind: Kind = editPlan ? "modify_sessions" : "create_plan";
       const profile = { ...context.profile, ...updates };
       if (profile.preferred_hard_days == null) {
         const answer = historicalPreference([...orderedHistory, { role: "user", content: message }]);
         if (answer) profile.preferred_hard_days = updates.preferred_hard_days = answer;
       }
-      if (!active) {
+      // Edits keep the scheduled race. Rebuilds can use a newly confirmed goal.
+      const raceObjective = String(
+        editPlan?.race_objective ?? profile.race_objective ?? active?.race_objective ?? "",
+      );
+      const raceDate = String(
+        editPlan?.race_date ?? profile.race_date ?? active?.race_date ?? "",
+      ).slice(0, 10);
+      if (raceObjective) profile.race_objective = raceObjective;
+      if (raceDate) profile.race_date = raceDate;
+      if (!editPlan && (!active || !raceObjective || !raceDate)) {
         const french = isFrenchText(message || reply);
         const missing = missingEssentials(profile, baseline, orderedHistory, today, french);
         if (missing.length) {
@@ -298,9 +309,7 @@ export function coachTurn({
         }
       }
       output.preparing();
-      const raceObjective = String(active?.race_objective ?? profile.race_objective);
-      const raceDate = String(active?.race_date ?? profile.race_date).slice(0, 10);
-      const grid = active ? undefined : buildCalendarGrid(
+      const grid = editPlan ? undefined : buildCalendarGrid(
         planStartDate(today, String(profile.timezone ?? "Europe/Paris"), { raceDate, message }),
         raceDate,
         raceObjective,
@@ -314,14 +323,14 @@ export function coachTurn({
         maxDurationBySport,
         referencedIds: existing.map((s) => s.template_id),
       });
-      const result = await model(kind, {
-        task: kind,
+      const result = await model(resolvedKind, {
+        task: resolvedKind,
         today,
         profile,
         plan,
         baseline_90_days: baseline,
         metrics: { ...context.metrics, anchors: paceAnchors(profile) },
-        calendar_grid: active ? editGrid(active, today) : grid,
+        calendar_grid: editPlan ? editGrid(editPlan, today, raceDate, raceObjective) : grid,
         template_legend: templateLegend,
         templates: templates.map(summarizeTemplate),
       });

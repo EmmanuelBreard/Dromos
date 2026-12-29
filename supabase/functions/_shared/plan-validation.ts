@@ -550,11 +550,12 @@ export function validateProposal(
   const base = { kind: p.kind, summary: p.summary, base_plan_updated_at: current?.updated_at ?? null };
   const changes: Array<{ before: string | null; after: string | null }> = [];
   if (p.kind === "create_plan") {
-    const canReplace = !current ||
-      (current.status === "failed" && !current.plan_weeks.length) ||
-      isPlanFinished(current, today);
-    if (!canReplace) {
-      throw new Error("Plan exists");
+    // Match apply_plan_proposal so Coach only offers replacements that can be applied.
+    if (
+      current && current.status !== "active" &&
+      !(current.status === "failed" && !current.plan_weeks.length)
+    ) {
+      throw new Error("Plan unavailable for replacement");
     }
     const { plan, weeks } = preparePlan(p, lib, today, opts);
     for (const w of weeks) {

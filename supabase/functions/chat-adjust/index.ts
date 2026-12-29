@@ -1,6 +1,6 @@
 import { completion, json, localDate, rateLimit, serve } from "../_shared/coach-api.ts";
 import { addDays, library, sessionDate } from "../_shared/plan-validation.ts";
-import { laps, workoutHistory } from "../_shared/workouts.ts";
+import { laps, runQualityEvidence, workoutHistory } from "../_shared/workouts.ts";
 import { coachTurn } from "./turn.ts";
 
 serve(async (req, { db, userId, url }) => {
@@ -59,9 +59,21 @@ serve(async (req, { db, userId, url }) => {
     current?.plan_weeks.flatMap((w) => w.plan_sessions.map((s) => s.matched_workout_id)),
   );
   const recent = activities.filter((a) => matched.has(a.id)).slice(0, 3);
-  const lapIds = [...new Set([...recent, ...activities.slice(0, 3)].map((a) => a.id))];
-  const splits = lapIds.length ? await laps(db, lapIds) : { data: [], error: null };
+  const lapIds = new Set([...recent, ...activities.slice(0, 3)].map((a) => a.id));
+  const start28 = addDays(today, -27);
+  const runIds = new Set(
+    activities.filter((a) => a.normalized_sport === "run" && a.start_date_local >= start28).slice(0, 12)
+      .map((a) => a.id),
+  );
+  const ids = [...new Set([...lapIds, ...runIds])];
+  const splits = ids.length ? await laps(db, ids) : { data: [], error: null };
   if (splits.error) throw splits.error;
+  const runLaps = splits.data.filter((lap) => runIds.has(lap.activity_id));
+  if (metrics.run && runLaps.length) {
+    Object.assign(metrics.run, {
+      quality_28d: runQualityEvidence(activities, runLaps, today, profile.data),
+    });
+  }
   const orderedHistory = [...history.data].reverse();
   const context = {
     today,
@@ -71,7 +83,7 @@ serve(async (req, { db, userId, url }) => {
     metrics,
     recent_workouts: activities.slice(0, 16),
     last_three_completed: recent,
-    laps: splits.data,
+    laps: splits.data.filter((lap) => lapIds.has(lap.activity_id)),
   };
   return coachTurn({
     db,

@@ -6,6 +6,7 @@ import {
   type Library,
   lunaResponseFormat,
 } from "../_shared/plan-validation.ts";
+import { runQualityEvidence } from "../_shared/workouts.ts";
 import { coachTurn, isPlanningReady } from "./turn.ts";
 
 const today = "2026-12-29";
@@ -26,6 +27,87 @@ const availability = {
   preferred_hard_days: ["Friday"],
 };
 const profile = { ...goal, ...availability };
+const dec27Run = {
+  id: "ef2c36ae-70d8-4431-8e4b-38a8b0d21755",
+  start_date_local: "2026-12-27 09:51:26",
+  normalized_sport: "run",
+  duration_seconds: 2928,
+  distance_meters: 11056.93,
+  average_heartrate: 158.4,
+};
+const dec27Laps = [
+  // Distance (m), moving time (s), average HR, max HR.
+  [1000.00000003795, 305, 126.75, 135],
+  [609.343999896027, 183, 137.421052631579, 140],
+  [390.656000085377, 112, 140.545454545455, 143],
+  [1218.6879999434, 362, 146.541666666667, 158],
+  [781.312000047719, 181, 166.945945945946, 172],
+  [828.031999860115, 191, 171.054054054054, 172],
+  [171.968000158813, 38, 172, 173],
+  [1437.37599997675, 365, 168.219178082192, 177],
+  [562.624000094597, 124, 177.28, 179],
+  [1046.71999970082, 267, 168.442307692308, 178],
+  [953.280000332624, 220, 177.022727272727, 181],
+  [656.063999773969, 152, 180.1, 181],
+  [343.936000142473, 96, 178.631578947368, 181],
+  [1056.93338059455, 329, 150.166666666667, 168],
+  [0, 4, 146, 146],
+].map(([distance, moving_time, average_heartrate, max_heartrate], lap_index) => ({
+  activity_id: dec27Run.id,
+  lap_index,
+  distance,
+  moving_time,
+  average_heartrate,
+  max_heartrate,
+}));
+
+Deno.test("Dec 27 laps show three fast blocks at 3:49/km without a continuous 10-minute effort", () => {
+  const evidence = runQualityEvidence([dec27Run], dec27Laps.toReversed(), today, { vma: 18 });
+  assert.equal(evidence.sessions.length, 1);
+  const [session] = evidence.sessions;
+  assert.equal(session.date, "2026-12-27");
+  assert.equal(session.confidence, "inferred");
+  assert.equal(session.blocks, 3);
+  assert.equal(session.work_total_m, 3953);
+  assert.equal(session.work_sec_km, 229);
+  assert.deepEqual(evidence.best_sustained_sec_km, { "5min": 230, "10min": null, "20min": null });
+});
+
+Deno.test("without VMA, substantial speed-ups and slow-downs split otherwise fast laps", () => {
+  const laps = [360, 250, 230, 250, 360].map((moving_time, lap_index) => ({
+    activity_id: dec27Run.id,
+    lap_index,
+    moving_time,
+    distance: 1000,
+  }));
+  const run = { ...dec27Run, duration_seconds: 1450, distance_meters: 5000 };
+  for (const vma of [undefined, 0]) {
+    const evidence = runQualityEvidence([run], laps, today, { vma });
+    assert.equal(evidence.sessions[0].blocks, 3);
+    assert.equal(evidence.sessions[0].work_total_m, 3000);
+    assert.equal(evidence.best_sustained_sec_km["5min"], null);
+  }
+  // At VMA 18 the 82% cutoff excludes both 4:10/km splits.
+  const capped = runQualityEvidence([run], laps, today, { vma: 18 });
+  assert.equal(capped.sessions[0].work_total_m, 1000);
+  assert.equal(capped.sessions[0].work_sec_km, 230);
+});
+
+Deno.test("stationary recoveries cannot create a sustained best", () => {
+  const laps = [[1000, 330], [1000, 230], [0, 60], [1000, 230], [1000, 330]].map(
+    ([distance, moving_time], lap_index) => ({
+      activity_id: dec27Run.id,
+      lap_index,
+      distance,
+      moving_time,
+    }),
+  );
+  const run = { ...dec27Run, duration_seconds: 1180, distance_meters: 4000 };
+  const evidence = runQualityEvidence([run], laps, today, { vma: 18 });
+  assert.equal(evidence.sessions[0].blocks, 2);
+  assert.equal(evidence.best_sustained_sec_km["5min"], null);
+});
+
 const olympic = {
   status: "active",
   updated_at: "2026-06-06T10:00:00Z",
@@ -281,6 +363,70 @@ Deno.test("Luna escalation merges intake, streams Astra, saves a single replacem
   }
 });
 
+const pushback = "c'est trop facile, j'ai déjà fait 3×2k à 3:49 dimanche dernier";
+const revised = {
+  ...prepared,
+  reply: "J'ai ajusté les séances de seuil à tes allures récentes. Vérifie le plan proposé.",
+  weeks: [{
+    ...prepared.weeks[0],
+    sessions: [{ d: 6, t: "RUN_Tempo_06", b: false, n: null }],
+  }, ...prepared.weeks.slice(1)],
+};
+
+Deno.test("pushback on an active plan produces a full Astra replacement against the live version", async () => {
+  const quality = runQualityEvidence([dec27Run], dec27Laps, today, { vma: 18 });
+  const { calls, saved, cards, warnings } = await runTurn([
+    { ...escalation, profile_updates: null },
+    revised,
+  ], {
+    context: {
+      ...active,
+      profile: { ...profile, vma: 18 },
+      metrics: { ...context.metrics, run: { ...context.metrics.run, quality_28d: quality } },
+    },
+    message: pushback,
+  });
+  assert.deepEqual(warnings, []);
+  const [luna, astra] = calls;
+  assert.equal(luna.response_format, lunaResponseFormat);
+  assert.match(luna.messages[0].content, /complete rebuilds or recalibrations of active plans/);
+  assert.equal(astra.response_format, astraCreatePlanFormat);
+  assert.equal(astra.messages.at(-1)?.content, pushback);
+  const data = JSON.parse(astra.messages[1].content);
+  assert.equal(data.task, "create_plan");
+  assert.equal(data.plan.status, "active");
+  assert.equal(data.calendar_grid.weeks.length, revised.weeks.length);
+  assert.deepEqual(data.metrics.run.quality_28d, quality);
+  assert.equal(saved.p_reply, revised.reply);
+  assert.equal(saved.p_proposal?.base_plan_updated_at, active.plan.updated_at);
+  assert.equal(saved.p_proposal?.payload.weeks?.[0].sessions[0].template_id, "RUN_Tempo_06");
+  assert.deepEqual(cards.map((card) => card.kind), ["create_plan"]);
+});
+
+Deno.test("pushback on a pending full plan revises the proposal before it is applied", async () => {
+  const pending = { ...context, plan: null, profile };
+  const first = await runTurn([escalation, prepared], { context: pending });
+  assert.equal(first.saved.p_proposal?.kind, "create_plan");
+  const orderedHistory = [
+    ...history,
+    { role: "user", content: first.saved.p_message! },
+    { role: "assistant", content: first.saved.p_reply },
+  ];
+  const { calls, saved, cards, warnings } = await runTurn([
+    { ...escalation, profile_updates: null },
+    revised,
+  ], { context: pending, orderedHistory, message: pushback });
+  assert.deepEqual(warnings, []);
+  assert.match(calls[0].messages[0].content, /requested revisions to pending full-plan proposals/);
+  assert.equal(calls[1].response_format, astraCreatePlanFormat);
+  assert.deepEqual(calls[1].messages.slice(2, -1), orderedHistory);
+  assert.equal(calls[1].messages.at(-1)?.content, pushback);
+  assert.equal(saved.p_reply, revised.reply);
+  assert.equal(saved.p_proposal?.base_plan_updated_at, null);
+  assert.equal(saved.p_proposal?.payload.weeks?.[0].sessions[0].template_id, "RUN_Tempo_06");
+  assert.deepEqual(cards.map((card) => card.kind), ["create_plan"]);
+});
+
 Deno.test("a final hard-day answer replaces a stale Olympic goal and starts the 10K plan today", async () => {
   const stale = { ...context.profile, race_date: olympic.race_date };
   const updates = {
@@ -473,11 +619,16 @@ Deno.test("large live adjustments and live retries use the non-null Astra edit s
         profile_updates: { fri_duration: 45 },
       },
       { reply: "Review the schedule.", proposal: edit },
-    ], { context: active, message: retry ? "Try again" : "Rebuild the next two weeks." });
+    ], {
+      context: { ...active, profile: { ...profile, race_date: olympic.race_date } },
+      message: retry ? "Try again" : "Rebuild the next two weeks.",
+    });
     assert.equal(calls.length, 2);
     assert.equal(calls[1].response_format, astraModifyFormat);
     const data = JSON.parse(calls[1].messages[1].content);
     assert.equal(data.profile.fri_duration, retry ? 60 : 45);
+    assert.equal(data.profile.race_date, active.plan.race_date);
+    assert.equal(data.calendar_grid.race_date, active.plan.race_date);
     assert.deepEqual(data.calendar_grid.weeks[0].allowed_days, [1, 2, 3, 4, 5, 6]);
     assert.deepEqual(saved.p_proposal?.payload.operations, [move]);
     assert.equal(cards[0].kind, "modify_sessions");

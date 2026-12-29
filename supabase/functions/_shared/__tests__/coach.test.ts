@@ -128,7 +128,14 @@ Deno.test("validate owned sessions and calculate card from actual dates", () => 
 Deno.test("create uses import materialization and rejects invalid library, date or sports", () => {
   const result = validateProposal(create, null, today, lib);
   assert.ok(result.payload.weeks?.[0].sessions[0].structure.segments.length);
-  assert.throws(() => validateProposal(create, current, today, lib));
+  const replacement = validateProposal(create, current, today, lib);
+  assert.equal(replacement.base_plan_updated_at, current.updated_at);
+  assert.deepEqual(replacement.payload, result.payload);
+  for (const status of ["generating", "failed"]) {
+    assert.throws(() => validateProposal(create, { ...current, status }, today, lib));
+  }
+  const failed = { ...current, status: "failed", plan_weeks: [] };
+  assert.equal(validateProposal(create, failed, today, lib).base_plan_updated_at, failed.updated_at);
   assert.throws(() => validateProposal(create, null, "2027-01-06", lib));
   assert.throws(() => validateProposal(create, null, today, new Map()));
   for (
@@ -823,6 +830,19 @@ Deno.test("workout history uses full local 7/28/90 day windows, Monday totals, w
   assert.deepEqual(metrics.recent7.at(-1), ["2026-12-23", "run", 60, 12]);
   assert.deepEqual(metrics.anchors, {
     goal_pace_sec_km: 222,
-    vma_paces_sec_km: { 65: 308, 75: 267, 85: 235, 90: 222, 95: 211 },
+    vma_kmh: 18,
+    vma_paces_sec_km: {
+      65: 308,
+      70: 286,
+      75: 267,
+      80: 250,
+      85: 235,
+      87: 230,
+      88: 227,
+      90: 222,
+      95: 211,
+      98: 204,
+      100: 200,
+    },
   });
 });
