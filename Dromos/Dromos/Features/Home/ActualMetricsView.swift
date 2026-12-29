@@ -9,7 +9,7 @@
 
 import SwiftUI
 
-/// Compact adaptive metric grid showing actual Strava performance data for a completed session.
+/// Compact adaptive metric grid showing actual HealthKit performance data for a completed session.
 /// Displays sport-specific metrics (duration, distance, pace, power, HR) derived from the matched activity.
 /// Nil metrics are omitted entirely — the grid collapses gracefully to avoid empty cells.
 ///
@@ -17,7 +17,7 @@ import SwiftUI
 /// and 5-cell (Bike-with-power) cases without conditional layouts.
 struct ActualMetricsView: View {
 
-    let activity: StravaActivity
+    let activity: WorkoutActivity
 
     // MARK: - Metric Cell Model
 
@@ -42,14 +42,14 @@ struct ActualMetricsView: View {
     private var cells: [MetricCell] {
         var result: [MetricCell] = []
 
-        // Duration — always present (movingTime is non-optional)
+        // Duration — always present (durationSeconds is non-optional)
         result.append(MetricCell(
             label: "Duration",
-            value: ActivityFormatters.formatDuration(seconds: activity.movingTime)
+            value: ActivityFormatters.formatDuration(seconds: activity.durationSeconds)
         ))
 
         // Distance — present when available
-        if let distanceMeters = activity.distance {
+        if let distanceMeters = activity.distanceMeters {
             result.append(MetricCell(
                 label: "Distance",
                 value: ActivityFormatters.formatDistance(meters: distanceMeters)
@@ -115,10 +115,24 @@ struct ActualMetricsView: View {
             }
 
         default:
-            // Unknown sport: no sport-specific cells, only common metrics above
-            break
+            if let hr = activity.averageHeartrate {
+                result.append(MetricCell(label: "Avg HR", value: ActivityFormatters.formatHR(bpm: hr)))
+            }
         }
 
+        if activity.normalizedSport == "run", let power = activity.averageWatts {
+            result.append(MetricCell(label: "Avg Power", value: ActivityFormatters.formatPower(watts: power)))
+        }
+        if let cadence = activity.averageCadence {
+            let unit = activity.normalizedSport == "run" ? "spm" : "rpm"
+            result.append(MetricCell(label: "Cadence", value: "\(Int(cadence.rounded())) \(unit)"))
+        }
+        if let energy = activity.activeEnergyKcal {
+            result.append(MetricCell(label: "Energy", value: "\(Int(energy.rounded())) kcal"))
+        }
+        if let strokes = activity.swimmingStrokes {
+            result.append(MetricCell(label: "Strokes", value: String(strokes)))
+        }
         return result
     }
 

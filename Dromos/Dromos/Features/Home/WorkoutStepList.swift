@@ -51,7 +51,7 @@ struct WorkoutStepList: View {
     /// Standard step row: name on the left, duration on the right.
     /// Splits `"15' warmup - 156 W"` into `"warmup"` (primary) + `"15'"` (right) + `"@ 156 W"` (target sub-line).
     private func simpleRow(for step: StepSummary) -> some View {
-        let parts = parseStep(step.text)
+        let parts = Self.parseStep(step.text)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline) {
                 Text(parts.name)
@@ -78,27 +78,29 @@ struct WorkoutStepList: View {
     /// multiplier + optional label extraction is deterministic.
     private func repeatRow(for step: StepSummary) -> some View {
         let split = splitMultiplier(step.text)
-        return HStack(alignment: .firstTextBaseline, spacing: 0) {
-            // Two-line composition: multiplier + label on top, with the rest of the
-            // collapsed parenthetical wrapping below at .secondary weight.
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if let multiplier = split.multiplier {
-                        Text(multiplier)
-                            .font(.body.weight(.bold))
-                            .foregroundColor(.accentColor)
-                            .monospacedDigit()
-                    }
-                    Text(split.title)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if let multiplier = split.multiplier {
+                    Text(multiplier)
+                        .font(.body.weight(.bold))
+                        .foregroundColor(.accentColor)
+                        .monospacedDigit()
+                }
+                Text(split.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundColor(.primary)
+                Spacer(minLength: 8)
+                if let dur = step.blockDuration {
+                    Text(dur)
                         .font(.body.weight(.semibold))
+                        .monospacedDigit()
                         .foregroundColor(.primary)
                 }
-                Text(split.body)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
+            Text(split.body)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.leading, 12)
         .padding(.vertical, 6)
@@ -114,16 +116,15 @@ struct WorkoutStepList: View {
 
     /// Parsed components of a non-repeat step string.
     /// Example: `"15' warmup - 156 W"` → name `"warmup"`, duration `"15'"`, target `"156 W"`.
-    private struct ParsedStep {
+    struct ParsedStep {
         let name: String
         let duration: String
         let target: String?
     }
 
     /// `WorkoutLibraryService` formats steps consistently as `"<duration> <label>[ - <metric>]"`.
-    /// This helper unpacks that into the three slots we render. Falls back to using the entire
-    /// string as `name` if the format diverges, so we never crash on an unexpected template.
-    private func parseStep(_ text: String) -> ParsedStep {
+    /// Keep a distance unit with the number and allow the label to contain spaces.
+    static func parseStep(_ text: String) -> ParsedStep {
         // Split off the optional " - <target>" tail first so leading "<duration> <label>" stays intact.
         let (head, target): (String, String?) = {
             if let dashRange = text.range(of: " - ") {
@@ -132,13 +133,16 @@ struct WorkoutStepList: View {
             return (text, nil)
         }()
 
-        // Head is "<duration> <label>" — duration is the first whitespace-delimited token.
+        // Split only at ASCII spaces so a non-breaking unit stays inside the first
+        // token. Legacy steps can still put a separate unit after the number.
         let trimmed = head.trimmingCharacters(in: .whitespaces)
-        if let firstSpace = trimmed.firstIndex(of: " ") {
-            let duration = String(trimmed[..<firstSpace])
-            let name = String(trimmed[trimmed.index(after: firstSpace)...])
-                .trimmingCharacters(in: .whitespaces)
-            return ParsedStep(name: name.isEmpty ? trimmed : name, duration: duration, target: target)
+        let tokens = trimmed.split(separator: " ", maxSplits: 2)
+        if tokens.count >= 2 {
+            let unit = ["km", "m", "min", "s"].contains(tokens[1])
+            let count = unit ? 2 : 1
+            let duration = tokens.prefix(count).joined(separator: " ")
+            let name = tokens.dropFirst(count).joined(separator: " ")
+            return ParsedStep(name: name, duration: duration, target: target)
         }
         // Single token — render entire string as duration column for clarity.
         return ParsedStep(name: "", duration: trimmed, target: target)
@@ -167,7 +171,8 @@ struct WorkoutStepList: View {
             .trimmingCharacters(in: .whitespaces)
         let title = rawLabel.isEmpty ? "Main set" : rawLabel.capitalizedFirstLetter
 
-        let body = String(text[parenStart.upperBound..<parenEnd.lowerBound])
+        // Preserve the total distance suffix on swim blocks.
+        let body = (String(text[parenStart.upperBound..<parenEnd.lowerBound]) + text[parenEnd.upperBound...])
             .trimmingCharacters(in: .whitespaces)
         return (multiplier, title, body)
     }

@@ -27,7 +27,7 @@ struct WorkoutTemplate: Codable {
 /// Segments can be simple (work, warmup, cooldown) or nested repeats.
 /// Fields are optional since different segment types use different subsets.
 /// Uses `class` instead of `struct` to support recursive nesting (segments within segments).
-final class WorkoutSegment: Codable {
+nonisolated final class WorkoutSegment: Codable {
     // FIX #1: Changed to var to support convenience initializer for previews
     var label: String
     var durationMinutes: Int?
@@ -198,6 +198,15 @@ struct StepSummary: Identifiable {
     
     /// True for collapsed repeat block summaries
     let isRepeatBlock: Bool
+    /// Total time for all repetitions, including only the gaps between them.
+    let blockDuration: String?
+
+    init(text: String, intensityPct: Int?, isRepeatBlock: Bool, blockDuration: String? = nil) {
+        self.text = text
+        self.intensityPct = intensityPct
+        self.isRepeatBlock = isRepeatBlock
+        self.blockDuration = blockDuration
+    }
 }
 
 // MARK: - Workout Library JSON Structure
@@ -228,7 +237,7 @@ struct SessionStructure: Codable, Equatable {
 /// An explicit snake_case CodingKey would never match the post-conversion key and silently decode
 /// every field as nil. We rely on synthesized CodingKeys (which use the property names verbatim)
 /// so the strategy's conversion lines up.
-final class StructureSegment: Codable, Equatable {
+nonisolated final class StructureSegment: Codable, Equatable {
     /// warmup | work | recovery | cooldown | repeat | rest | drill
     var label: String
     var durationMinutes: Double?

@@ -512,6 +512,19 @@ final class WorkoutLibraryService {
         return flattenSegments(segments: template.segments)
     }
 
+    /// Recompute custom prescriptions from the same bars shown on the graph.
+    /// Library durations remain authoritative, even for materialized templates.
+    func resolvedDurationMinutes(
+        for session: PlanSession, ftp: Int?, vma: Double?, css: Int?, maxHr: Int?
+    ) -> Int {
+        guard session.structure != nil, session.templateId.hasPrefix("CUSTOM_") else {
+            return session.durationMinutes
+        }
+        let segments = flattenedSegments(for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
+        guard !segments.isEmpty else { return session.durationMinutes }
+        return max(1, Int(segments.reduce(0) { $0 + $1.durationMinutes }.rounded()))
+    }
+
     /// Dual-path entry: returns step summaries for a session.
     /// Reads `session.structure` first; if nil, looks up the template and uses the legacy formatter.
     func stepSummaries(
@@ -535,11 +548,13 @@ final class WorkoutLibraryService {
         return generateStepSummaries(segments: template.segments, sport: session.sport, ftp: ftp, vma: vma, css: css)
     }
 
-    /// Returns false for simple swims (1 leaf segment, no repeats) — show distance only.
+    /// Library swims with a single distance step only need the distance subtitle.
     /// Uses session.structure if present, else falls back to template lookup.
     func shouldShowWorkoutSteps(for session: PlanSession) -> Bool {
         guard session.sport.lowercased() == "swim" else { return true }
         if let structure = session.structure {
+            // A custom single swim can prescribe a time or pace that the subtitle omits.
+            if session.templateId.hasPrefix("CUSTOM_") { return !structure.segments.isEmpty }
             return !(structure.segments.count == 1 && structure.segments.first?.repeats == nil)
         }
         guard let template = templates[session.templateId] else { return false }
@@ -595,7 +610,7 @@ final class WorkoutLibraryService {
                             ))
                         } else if let restSec = seg.restSeconds {
                             out.append(FlatSegment(
-                                label: "rest",
+                                label: "Rest",
                                 durationMinutes: Double(restSec) / 60.0,
                                 intensityPct: nil,
                                 distanceMeters: nil,
@@ -618,6 +633,56 @@ final class WorkoutLibraryService {
         return out
     }
 
+    private func segmentMinutes(_ seg: StructureSegment, sport: String, vma: Double?, css: Int?) -> Double {
+        guard let repeats = seg.repeats, let segments = seg.segments else {
+            return seg.durationMinutes ?? estimatedMinutes(for: seg, sport: sport, vma: vma, css: css)
+        }
+        let work = segments.reduce(0.0) {
+            $0 + segmentMinutes($1, sport: sport, vma: vma, css: css)
+        }
+        let gap = seg.recovery.map { segmentMinutes($0, sport: sport, vma: vma, css: css) }
+            ?? Double(seg.restSeconds ?? 0) / 60
+        return Double(repeats) * work + Double(max(0, repeats - 1)) * gap
+    }
+
+    private func estimatedMinutes(
+        for seg: StructureSegment, sport: String, vma: Double?, css: Int?
+    ) -> Double {
+        guard let distance = seg.distanceMeters else { return 0 }
+        let km = Double(distance) / 1000
+        switch sport.lowercased() {
+        case "run":
+            if case let .pacePerKm(value)? = seg.target,
+               let seconds = paceStringToSeconds(value), seconds > 0 {
+                return km * Double(seconds) / 60
+            }
+            guard let vma, vma > 0 else { return km * 5 }
+            var fraction = 0.75
+            if case let .vmaPct(value, min, max)? = seg.target,
+               let pct = forPctMid(value: value, min: min, max: max), pct > 0 {
+                fraction = pct / 100
+            }
+            return km * 60 / (vma * fraction)
+        case "bike":
+            return km * 2
+        case "swim":
+            let hundreds = Double(distance) / 100
+            if case let .pacePerHundredM(value)? = seg.target,
+               let seconds = paceStringToSeconds(value), seconds > 0 {
+                return hundreds * Double(seconds) / 60
+            }
+            guard let css, css > 0 else { return hundreds * 110.0 / 60.0 }
+            var seconds = Double(css)
+            if case let .cssPct(value, min, max)? = seg.target,
+               let pct = forPctMid(value: value, min: min, max: max), pct > 0 {
+                seconds *= 100 / pct
+            }
+            return hundreds * seconds / 60
+        default:
+            return 0
+        }
+    }
+
     private func makeFlatSegment(
         from seg: StructureSegment,
         isRecovery: Bool,
@@ -627,11 +692,7 @@ final class WorkoutLibraryService {
         css: Int?,
         maxHr: Int?
     ) -> FlatSegment {
-        // Duration in minutes — prefer duration_minutes; fall back to estimate from distance for swim
-        var dur: Double = seg.durationMinutes ?? 0
-        if dur == 0, let distance = seg.distanceMeters {
-            dur = Double(distance) / 100.0 * 1.5
-        }
+        let dur = segmentMinutes(seg, sport: sport, vma: vma, css: css)
         let intensity = intensityPct(
             for: seg.target, sport: sport,
             ftp: ftp, vma: vma, css: css, maxHr: maxHr
@@ -644,7 +705,7 @@ final class WorkoutLibraryService {
         // when the segment's target is hr_pct_max or hr_zone (DRO-297).
         let hrPctForColor = hrPctMaxForColorValue(for: seg.target)
         return FlatSegment(
-            label: seg.label,
+            label: displayLabel(for: seg, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr),
             durationMinutes: dur,
             intensityPct: intensity,
             distanceMeters: seg.distanceMeters,
@@ -670,6 +731,56 @@ final class WorkoutLibraryService {
             return (bounds.lo + bounds.hi) / 2.0 * 100.0
         default:
             return nil
+        }
+    }
+
+    // The iOS UI, fixed steps and derived segment names are English. Coach replies,
+    // notes and descriptions follow the athlete's language (French for Emmanuel).
+    func displayLabel(
+        for seg: StructureSegment, sport: String, ftp: Int?, vma: Double?, css: Int?, maxHr: Int?
+    ) -> String {
+        switch seg.label.lowercased() {
+        case "warmup": return "Warm-up"
+        case "cooldown": return "Cool-down"
+        case "recovery": return "Recovery"
+        case "rest": return "Rest"
+        case "drill": return "Drill"
+        case "work": break
+        default: return seg.label.prefix(1).uppercased() + seg.label.dropFirst()
+        }
+
+        let sport = sport.lowercased()
+        if sport == "run" || sport == "swim", case let .rpe(value)? = seg.target {
+            if value <= 4 { return "Easy" }
+            if value <= 6 { return "Steady" }
+            if value <= 8 { return "Threshold" }
+            return sport == "swim" ? "Fast" : "VO2"
+        }
+        guard let pct = intensityPct(for: seg.target, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
+        else { return "Work" }
+        switch sport {
+        case "run":
+            switch seg.target {
+            case .hrZone?, .hrPctMax?:
+                // Zone midpoints put Z1–2, Z3, Z4 and Z5 in the corresponding bands.
+                if pct < 78 { return "Easy" }
+                if pct < 83 { return "Steady" }
+                return pct < 90 ? "Sub-threshold" : "VO2"
+            default:
+                if pct < 76 { return "Easy" }
+                if pct < 80 { return "Steady" }
+                if pct < 86 { return "Sub-threshold" }
+                return pct <= 92 ? "Threshold" : "VO2"
+            }
+        case "bike":
+            if pct < 75 { return "Endurance" }
+            if pct < 90 { return "Tempo" }
+            return pct <= 105 ? "Threshold" : "VO2"
+        case "swim":
+            if pct < 88 { return "Easy" }
+            if pct < 96 { return "Steady" }
+            return pct <= 103 ? "Threshold" : "Fast"
+        default: return "Work"
         }
     }
 
@@ -699,10 +810,9 @@ final class WorkoutLibraryService {
     ) -> [StepSummary] {
         var out: [StepSummary] = []
         for seg in segments {
-            if let repeats = seg.repeats, let nested = seg.segments {
+            if seg.repeats != nil, seg.segments != nil {
                 out.append(formatStructureRepeatBlock(
-                    repeats: repeats, segments: nested,
-                    recovery: seg.recovery, restSeconds: seg.restSeconds,
+                    seg,
                     sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr
                 ))
             } else {
@@ -720,7 +830,7 @@ final class WorkoutLibraryService {
         ftp: Int?, vma: Double?, css: Int?, maxHr: Int?
     ) -> StepSummary {
         let duration = formatStructureDuration(seg, sport: sport)
-        let label = seg.label
+        let label = displayLabel(for: seg, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
         let metric = displayString(for: seg.target, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
         let cue = (seg.cue?.isEmpty == false) ? seg.cue : nil
 
@@ -733,32 +843,39 @@ final class WorkoutLibraryService {
     }
 
     private func formatStructureRepeatBlock(
-        repeats: Int,
-        segments: [StructureSegment],
-        recovery: StructureSegment?,
-        restSeconds: Int?,
+        _ block: StructureSegment,
         sport: String,
         ftp: Int?, vma: Double?, css: Int?, maxHr: Int?
     ) -> StepSummary {
+        let repeats = block.repeats ?? 1
+        let segments = block.segments ?? []
+        let recovery = block.recovery
+        let restSeconds = block.restSeconds
+        func primaryLeaf(_ children: [StructureSegment]) -> StructureSegment? {
+            if let work = children.first(where: { $0.label == "work" }) { return work }
+            guard let first = children.first else { return nil }
+            if let nested = first.segments { return primaryLeaf(nested) }
+            return first
+        }
+        let primary = primaryLeaf(segments)
+        let blockTitle = primary.map {
+            displayLabel(for: $0, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
+        } ?? "Main set"
         var parts: [String] = []
         for seg in segments {
             // Recursively format nested repeats so 3-level nesting (e.g. SWIM_Tempo_02) reads cleanly.
-            if let innerRepeats = seg.repeats, let innerSegs = seg.segments {
+            if seg.repeats != nil, seg.segments != nil {
                 let inner = formatStructureRepeatBlock(
-                    repeats: innerRepeats, segments: innerSegs,
-                    recovery: seg.recovery, restSeconds: seg.restSeconds,
+                    seg,
                     sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr
                 )
                 parts.append(inner.text)
             } else {
                 let duration = formatStructureDuration(seg, sport: sport)
-                let label = seg.label
+                let label = displayLabel(for: seg, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
                 let metric = displayString(for: seg.target, sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr)
-                if let metric = metric {
-                    parts.append("\(duration) \(label) - \(metric)")
-                } else {
-                    parts.append("\(duration) \(label)")
-                }
+                let part = segments.count == 1 ? duration : "\(duration) \(label)"
+                parts.append(part + (metric.map { " - \($0)" } ?? ""))
             }
         }
         if let recovery = recovery {
@@ -770,25 +887,28 @@ final class WorkoutLibraryService {
             else                   { parts.append("\(restSec)\" rest") }
         }
         let inner = parts.joined(separator: " + ")
-        var text = "\(repeats)× (\(inner))"
+        var text = "\(repeats)× \(blockTitle) (\(inner))"
 
         // For swim, append the total block distance so it agrees with the subtitle.
-        // e.g. "8× (50m drill + 15\" rest) · 400m"
+        // e.g. "8× Drill (50 m + 15\" rest) · 400 m"
         // Only appended when every work segment in this block has distanceMeters (pure
         // distance-based swim blocks). Duration-based blocks (bike/run) are unaffected.
         if sport.lowercased() == "swim" {
             let blockDist = swimBlockDistance(repeats: repeats, segments: segments, recovery: recovery)
             if let blockDist = blockDist, blockDist > 0 {
-                text += " · \(blockDist)m"
+                text += " · \(blockDist)\u{00A0}m"
             }
         }
 
-        let firstLeaf = segments.first
+        let blockMins = segmentMinutes(block, sport: sport, vma: vma, css: css)
         let intensity = intensityPct(
-            for: firstLeaf?.target,
+            for: primary?.target,
             sport: sport, ftp: ftp, vma: vma, css: css, maxHr: maxHr
         )
-        return StepSummary(text: text, intensityPct: intensity, isRepeatBlock: true)
+        return StepSummary(
+            text: text, intensityPct: intensity, isRepeatBlock: true,
+            blockDuration: PlanSession.formatCompactDuration(minutes: max(1, Int(blockMins.rounded())))
+        )
     }
 
     /// Returns the total distance contributed by a repeat block (repeats × nested leaf distances
@@ -821,19 +941,19 @@ final class WorkoutLibraryService {
 
     private func formatStructureDuration(_ seg: StructureSegment, sport: String) -> String {
         if let distance = seg.distanceMeters {
-            if sport.lowercased() == "run" && distance >= 1000 {
+            if ["run", "bike"].contains(sport.lowercased()), distance >= 1000 {
                 let km = Double(distance) / 1000.0
                 return km.truncatingRemainder(dividingBy: 1) == 0
-                    ? "\(Int(km)) km"
-                    : String(format: "%.1f km", km)
+                    ? "\(Int(km))\u{00A0}km"
+                    : "\(km)\u{00A0}km"
             }
-            return "\(distance)m"
+            return "\(distance)\u{00A0}m"
         }
         if let mins = seg.durationMinutes {
-            // Render integer minutes when possible (5'); else with decimal (5.5')
-            let intMins = Int(mins)
-            if Double(intMins) == mins { return "\(intMins)'" }
-            return String(format: "%.1f'", mins)
+            let seconds = Int((mins * 60).rounded())
+            if seconds % 60 == 0 { return "\(seconds / 60)'" }
+            if seconds < 60 { return "\(seconds)\u{00A0}s" }
+            return secondsToMinSec(Double(seconds))
         }
         return "?"
     }
@@ -900,7 +1020,10 @@ final class WorkoutLibraryService {
             // Derive from hrZoneBounds midpoints so bar height and bar color share one source of truth.
             let idx = max(0, min(value - 1, Self.hrZoneBounds.count - 1))
             let b = Self.hrZoneBounds[idx]
-            return clampIntensity(((b.lo + b.hi) / 2.0) * 100.0)
+            // Average the bounds in whole percent first: (0.50 + 0.65) * 100 is 57.4999… in binary floating point,
+            // which rounded down to 57 instead of the intended 58.
+            let midpoint = ((b.lo * 100.0).rounded() + (b.hi * 100.0).rounded()) / 2.0
+            return clampIntensity(midpoint)
         case let .hrPctMax(value, min, max):
             return clampIntensity(forPctMid(value: value, min: min, max: max))
         case let .powerWatts(value, min, max):
@@ -932,10 +1055,10 @@ final class WorkoutLibraryService {
         if let mn = min, let mx = max {
             let lo = Int((Double(ftp) * mn / 100.0).rounded())
             let hi = Int((Double(ftp) * mx / 100.0).rounded())
-            return "\(lo)–\(hi) W"
+            return "\(lo)–\(hi)\u{00A0}W"
         }
         if let v = value {
-            return "\(Int((Double(ftp) * v / 100.0).rounded())) W"
+            return "\(Int((Double(ftp) * v / 100.0).rounded()))\u{00A0}W"
         }
         return nil
     }
@@ -973,8 +1096,8 @@ final class WorkoutLibraryService {
     }
 
     private func wattsRangeDisplay(value: Double?, min: Double?, max: Double?) -> String? {
-        if let mn = min, let mx = max { return "\(Int(mn.rounded()))–\(Int(mx.rounded())) W" }
-        if let v = value { return "\(Int(v.rounded())) W" }
+        if let mn = min, let mx = max { return "\(Int(mn.rounded()))–\(Int(mx.rounded()))\u{00A0}W" }
+        if let v = value { return "\(Int(v.rounded()))\u{00A0}W" }
         return nil
     }
 
@@ -1019,7 +1142,7 @@ final class WorkoutLibraryService {
         }
         let lo = Int((Double(maxHr) * bounds.lo).rounded())
         let hi = Int((Double(maxHr) * bounds.hi).rounded())
-        return "\(zoneName) (\(lo)–\(hi) bpm)"
+        return "\(zoneName) (\(lo)–\(hi)\u{00A0}bpm)"
     }
 
     /// Formats an HR % of max target.
@@ -1033,7 +1156,7 @@ final class WorkoutLibraryService {
             if let hr = maxHr {
                 let lo = Int((Double(hr) * mn / 100.0).rounded())
                 let hi = Int((Double(hr) * mx / 100.0).rounded())
-                return "HR \(pctStr) (\(lo)–\(hi) bpm)"
+                return "HR \(pctStr) (\(lo)–\(hi)\u{00A0}bpm)"
             }
             return "HR \(pctStr)"
         }
@@ -1041,7 +1164,7 @@ final class WorkoutLibraryService {
             let pctStr = "\(Int(v.rounded()))% max"
             if let hr = maxHr {
                 let bpm = Int((Double(hr) * v / 100.0).rounded())
-                return "HR \(pctStr) (\(bpm) bpm)"
+                return "HR \(pctStr) (\(bpm)\u{00A0}bpm)"
             }
             return "HR \(pctStr)"
         }
@@ -1101,10 +1224,7 @@ final class WorkoutLibraryService {
     /// km/h → "5:30" pace. Same shape as `speedToPace` but without the `/km` suffix.
     private func speedToPaceShort(_ speed: Double) -> String {
         guard speed > 0 else { return "?:??" }
-        let minutesPerKm = 60.0 / speed
-        let m = Int(minutesPerKm)
-        let s = Int((minutesPerKm - Double(m)) * 60.0)
-        return String(format: "%d:%02d", m, s)
+        return secondsToMinSec(3600 / speed)
     }
 
     /// Total seconds → "1:38" minute:second.

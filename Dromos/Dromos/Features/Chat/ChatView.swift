@@ -22,6 +22,10 @@ struct ChatView: View {
 
     @ObservedObject var chatService: ChatService
 
+    var hasPlan = false
+    var ready = true
+    var refreshPlan: () async -> Void = {}
+
     /// Current text in the message input field.
     @State private var messageText = ""
     @FocusState private var isInputFocused: Bool
@@ -53,17 +57,13 @@ struct ChatView: View {
                 // ── Input bar (floating capsule, no divider) ───────────────
                 inputBar
             }
-            .navigationTitle("Chat")
-        }
-        .task {
-            await chatService.fetchMessages()
+            .navigationTitle("Coach")
         }
     }
 
     // MARK: - Welcome State
 
     /// Shown when the thread is empty and no stream is in flight.
-    /// Renders the V0 opening greeting as an assistant bubble (NOT stored in DB).
     private var welcomeState: some View {
         ScrollView {
             LazyVStack(spacing: 12) {
@@ -71,7 +71,10 @@ struct ChatView: View {
                     id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
                     userId: UUID(),
                     role: "assistant",
-                    content: "Hi — I'm here to help you get the most out of your plan. Ask me about today's session, what your workouts mean, how to pace tomorrow's effort, or why your plan looks the way it does. I can't change your plan yet — that's coming soon — but I can help you get the most out of it.",
+                    content: hasPlan
+                        ? "Ask me about your workouts or upcoming sessions. I can suggest plan changes for you to review."
+                        : ready ? "Let’s build your plan. What’s your goal and when would you like to reach it?"
+                        : "I’m checking your recent workouts so we can build your plan together.",
                     createdAt: Date()
                 ))
             }
@@ -89,17 +92,42 @@ struct ChatView: View {
             ScrollView {
                 LazyVStack(spacing: 12) {
                     ForEach(chatService.messages) { message in
-                        ChatBubbleView(message: message)
-                            .id(message.id)
+                        VStack(alignment: .leading, spacing: 8) {
+                            ChatBubbleView(message: message)
+                            if let card = chatService.proposals[message.id] {
+                                PlanProposalCard(proposal: card, isBusy: chatService.resolving == card.id) { action in
+                                    Task {
+                                        if await chatService.resolve(card, action: action) {
+                                            await refreshPlan()
+                                        }
+                                    }
+                                }
+                                .disabled(chatService.resolving != nil || chatService.isLoading)
+                            }
+                        }
+                        .id(message.id)
                     }
 
                     // Typing indicator — shown while the edge function is processing
                     // (isLoading = true, no chunks yet). Replaced by the streaming
                     // bubble as soon as the first token arrives.
-                    if chatService.isLoading
-                        && (chatService.streamingMessage == nil || chatService.streamingMessage!.isEmpty) {
-                        TypingIndicator()
-                            .id("typing-indicator")
+                    if chatService.isLoading && (chatService.streamingMessage?.isEmpty ?? true) {
+                        Group {
+                            if let status = chatService.statusMessage {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(status).font(.subheadline)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .background(Color(.systemGray6), in: Capsule())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal)
+                            } else {
+                                TypingIndicator()
+                            }
+                        }
+                        .id("typing-indicator")
                     }
 
                     // Streaming bubble — fills in word-by-word as tokens arrive.
@@ -117,12 +145,17 @@ struct ChatView: View {
                 .padding(.vertical, 8)
             }
             // Auto-scroll to newest persisted message when the list grows.
-            .onChange(of: chatService.messages.count) { _, _ in
+            .onChange(of: chatService.messages.count, initial: true) { _, _ in
                 withAnimation {
                     scrollProxy.scrollTo(chatService.messages.last?.id, anchor: .bottom)
                 }
             }
             // Auto-scroll live during streaming so new tokens stay visible.
+            .onChange(of: chatService.statusMessage) { _, status in
+                if status != nil {
+                    scrollProxy.scrollTo("typing-indicator", anchor: .bottom)
+                }
+            }
             .onChange(of: chatService.streamingMessage) { _, _ in
                 withAnimation {
                     scrollProxy.scrollTo("streaming-bubble", anchor: .bottom)
@@ -172,8 +205,8 @@ struct ChatView: View {
                 .padding(.leading, 18)
                 .padding(.vertical, 10)
                 .onChange(of: messageText) { _, newValue in
-                    if newValue.count > 1000 {
-                        messageText = String(newValue.prefix(1000))
+                    if newValue.unicodeScalars.count > 1000 {
+                        messageText = String(newValue.unicodeScalars.prefix(1000))
                     }
                 }
 
@@ -199,7 +232,7 @@ struct ChatView: View {
 
     /// True when the send button should be disabled.
     private var isSendDisabled: Bool {
-        messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chatService.isLoading
+        messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chatService.isLoading || !ready || chatService.resolving != nil
     }
 
     /// Captures and clears the text field, then dispatches the async send.
@@ -210,6 +243,7 @@ struct ChatView: View {
         isInputFocused = false
         Task {
             await chatService.sendMessage(text)
+            if chatService.errorMessage != nil && messageText.isEmpty { messageText = text }
         }
     }
 }

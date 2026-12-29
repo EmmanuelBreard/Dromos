@@ -14,6 +14,7 @@ import SwiftUI
 /// 2. Authenticated but onboarding incomplete → OnboardingFlowView
 /// 3. Authenticated and onboarding complete → MainTabView
 struct RootView: View {
+    @ObservedObject var health: HealthKitService
     @StateObject private var authService = AuthService()
 
     var body: some View {
@@ -33,14 +34,14 @@ struct RootView: View {
                 AuthView(authService: authService)
             } else if !authService.onboardingCompleted {
                 // Signed in but onboarding incomplete → show onboarding flow
-                OnboardingFlowView(authService: authService)
-            } else if !authService.hasPlan {
-                // Signed in and onboarded but no active plan → show plan generation
-                PlanGenerationView(authService: authService)
+                OnboardingFlowView(authService: authService, health: health)
             } else {
-                // Signed in, onboarded, and has plan → show main app
-                MainTabView(authService: authService)
+                MainTabView(authService: authService, health: health)
+                    .id(authService.currentUserId)
             }
+        }
+        .onChange(of: authService.currentUserId) { previous, current in
+            if previous != nil && previous != current { health.stop() }
         }
         .animation(.none, value: authService.isInitializing)
         .animation(.default, value: authService.isAuthenticated)
@@ -50,5 +51,5 @@ struct RootView: View {
 }
 
 #Preview("Logged Out") {
-    RootView()
+    RootView(health: HealthKitService())
 }

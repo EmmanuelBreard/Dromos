@@ -49,6 +49,9 @@ struct SessionCardView: View {
     }
 
     var body: some View {
+        let minutes = workoutLibrary.resolvedDurationMinutes(
+            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+        )
         VStack(alignment: .leading, spacing: 12) {
             // Row 1: Sport icon + name + duration + type badge
             HStack(spacing: 12) {
@@ -66,11 +69,11 @@ struct SessionCardView: View {
 
                     // Duration (+ swim distance when available)
                     if session.sport.lowercased() == "swim", let distance = swimDistance, distance > 0 {
-                        Text("\(session.formattedDuration) · \(PlanSession.formatDistance(distance))")
+                        Text("\(PlanSession.formatDuration(minutes: minutes)) · \(PlanSession.formatDistance(distance))")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     } else {
-                        Text(session.formattedDuration)
+                        Text(PlanSession.formatDuration(minutes: minutes))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
@@ -106,20 +109,18 @@ struct SessionCardView: View {
             }
             
             if case .completed(let activity) = completionStatus {
-                // COMPLETED LAYOUT: actual Strava data is primary content, planned workout is collapsible.
-
                 Divider()
 
                 // Actual metrics always visible for completed sessions
-                ActualMetricsView(activity: activity)
+                CompletedActivityMetrics(activity: activity, vma: vma, ftp: ftp, css: css, maxHr: maxHr)
 
                 // GPS map when a non-empty encoded polyline is available
-                if let polyline = activity.summaryPolyline, !polyline.isEmpty {
-                    StravaRouteMapView(encodedPolyline: polyline)
+                if let polyline = activity.routePolyline, !polyline.isEmpty {
+                    WorkoutRouteMapView(encodedPolyline: polyline)
                 }
 
                 // Coach feedback — always visible when present, truncated to 2 lines by default
-                if let feedback = session.feedback {
+                if session.matchedWorkoutId == activity.id, let feedback = session.feedback {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) {
                             Image(systemName: "message.fill")
@@ -148,35 +149,17 @@ struct SessionCardView: View {
                     }
                 }
 
-                // "Planned workout" disclosure — only when a template exists
-                if template != nil {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            showPlannedWorkout.toggle()
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: "doc.on.clipboard")
-                                .font(.caption)
-                            Text("Planned workout")
-                                .font(.subheadline)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .rotationEffect(.degrees(showPlannedWorkout ? 90 : 0))
-                        }
-                        .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-
-                    if showPlannedWorkout {
-                        plannedWorkoutContent
-                    }
+                let hasSteps = session.sport.lowercased() != "strength"
+                    && (session.structure != nil || template != nil)
+                    && workoutLibrary.shouldShowWorkoutSteps(for: session)
+                if hasSteps || session.notes?.isEmpty == false {
+                    plannedWorkoutButton
+                    if showPlannedWorkout { plannedWorkoutContent(minutes: minutes) }
                 }
 
             } else {
                 // PLANNED / MISSED LAYOUT: workout detail is always visible (no disclosure).
-                plannedWorkoutContent
+                plannedWorkoutContent(minutes: minutes)
             }
         }
         .padding(16)
@@ -197,20 +180,39 @@ struct SessionCardView: View {
 
     // MARK: - Planned Workout Content
 
-    /// Shared planned workout rendering used by both the completed-card disclosure and
-    /// the always-visible planned/missed layout. Contains coaching notes, workout steps,
-    /// intensity graph, and swim distance (swim-only, simple sessions).
-    ///
-    /// Strength sessions show notes only — no graph, no step list (DRO-297).
+    private var plannedWorkoutButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showPlannedWorkout.toggle()
+            }
+        } label: {
+            HStack {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.caption)
+                Text("View planned workout")
+                    .font(.subheadline)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .rotationEffect(.degrees(showPlannedWorkout ? 90 : 0))
+            }
+            .foregroundColor(.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func coachingNotes(_ notes: String) -> some View {
+        Text(notes)
+            .font(.subheadline)
+            .foregroundColor(.secondary)
+            .padding(.bottom, 4)
+    }
+
+    /// Full planned content shared by completed, planned and missed sessions.
     @ViewBuilder
-    private var plannedWorkoutContent: some View {
-        // Coaching notes from plan (displayed above workout steps when present).
-        // These come from plan_sessions.notes and carry pre-session coaching guidance.
+    private func plannedWorkoutContent(minutes: Int) -> some View {
         if let notes = session.notes, !notes.isEmpty {
-            Text(notes)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .padding(.bottom, 4)
+            coachingNotes(notes)
         }
 
         // Strength sessions: notes are the only content — no graph, no steps (DRO-297).
@@ -224,7 +226,11 @@ struct SessionCardView: View {
                     ftp: ftp, vma: vma, css: css, maxHr: maxHr
                 )
                 if !steps.isEmpty {
-                    WorkoutStepsView(steps: steps)
+                    if session.templateId.hasPrefix("CUSTOM_") {
+                        WorkoutStepList(steps: steps)
+                    } else {
+                        WorkoutStepsView(steps: steps)
+                    }
                 }
 
                 let segments = workoutLibrary.flattenedSegments(
@@ -232,7 +238,8 @@ struct SessionCardView: View {
                     ftp: ftp, vma: vma, css: css, maxHr: maxHr
                 )
                 if !segments.isEmpty {
-                    let totalDuration = segments.reduce(0) { $0 + $1.durationMinutes }
+                    let totalDuration = session.templateId.hasPrefix("CUSTOM_")
+                        ? Double(minutes) : segments.reduce(0) { $0 + $1.durationMinutes }
                     WorkoutGraphView(
                         segments: segments,
                         totalDurationMinutes: totalDuration,

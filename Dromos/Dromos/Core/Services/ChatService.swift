@@ -1,239 +1,179 @@
-//
-//  ChatService.swift
-//  Dromos
-//
-//  Created by Mamma Aiuto Gang on 22/02/2026.
-//  Updated by Mamma Aiuto Gang — DRO-259: SSE streaming consumer.
-//
-
+// ChatService.swift
 import Combine
 import Foundation
 import Supabase
 
-/// Service handling all chat interactions: fetching history, sending messages, and clearing history.
-///
-/// Follows the @MainActor ObservableObject pattern used across Dromos services.
-///
-/// Message flow (DRO-259):
-///   1. Optimistic user bubble appended immediately to `messages`.
-///   2. JWT acquired via `client.auth.session`.
-///   3. A raw `URLRequest` is fired at the `chat-adjust` edge function with
-///      `Accept: text/event-stream` — the function streams back OpenAI chunks verbatim.
-///   4. Each SSE `data:` line is parsed into a minimal `StreamChunk`; `delta.content`
-///      fragments are appended to `streamingMessage` so the UI can show live text.
-///   5. On stream completion, a final `ChatMessage` is appended to `messages` and
-///      `streamingMessage` is set to nil.
-///   6. On any error, the optimistic bubble is rolled back and `errorMessage` is set.
 @MainActor
 final class ChatService: ObservableObject {
+    @Published private(set) var messages: [ChatMessage] = []
+    @Published private(set) var proposals: [UUID: PlanProposal] = [:]
+    @Published private(set) var resolving: UUID?
+    @Published private(set) var isLoading = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var streamingMessage: String?
+    @Published private(set) var statusMessage: String? = nil
 
-    // MARK: - Published Properties
+    private struct StreamRequest: Encodable {
+        let message: String?
+        let intake: Bool?
+        let supportsStatus = true
+    }
 
-    /// The current conversation history, ordered by creation date ascending.
-    @Published var messages: [ChatMessage] = []
+    private struct StreamStatus: Decodable {
+        let phase: String
+    }
 
-    /// True while a message send or history fetch is in progress.
-    @Published var isLoading = false
-
-    /// Last error message from any chat operation, nil if no error.
-    @Published var errorMessage: String?
-
-    /// The partial assistant message text currently being streamed.
-    /// - `nil`: no stream in flight.
-    /// - `""` (empty string): stream has just started, no tokens yet.
-    /// - non-empty string: one or more tokens have arrived.
-    @Published var streamingMessage: String?
-
-    // MARK: - Private Types
-
-    /// Minimal Decodable struct matching OpenAI's streaming chunk shape:
-    /// `{ "choices": [{ "delta": { "content": "..." } }] }`
-    ///
-    /// All fields are optional so parse failures are tolerated gracefully —
-    /// OpenAI also sends heartbeat chunks where `content` is absent.
     private struct StreamChunk: Decodable {
-        let choices: [Choice]?
+        let choices: [Choice]
         struct Choice: Decodable {
-            let delta: Delta?
-            struct Delta: Decodable {
-                let content: String?
-            }
+            let delta: Delta
+            struct Delta: Decodable { let content: String? }
         }
     }
 
-    // MARK: - Private Properties
-
     private let client = SupabaseClientProvider.client
 
-    // MARK: - Public Methods
-
-    /// Fetches the full message history for the current user from `chat_messages`,
-    /// ordered by `created_at` ascending (oldest first).
     func fetchMessages() async {
-        guard let userId = try? await client.auth.session.user.id else {
-            errorMessage = "Unable to load chat history. Please sign in again."
-            return
-        }
-
+        guard !isLoading, let id = client.auth.currentUser?.id else { return }
         isLoading = true
-        errorMessage = nil
         defer { isLoading = false }
-
         do {
-            let fetched: [ChatMessage] = try await client
-                .from("chat_messages")
-                .select()
-                .eq("user_id", value: userId)
-                .order("created_at")
-                .execute()
-                .value
-
-            messages = fetched
+            let fetched: [ChatMessage] = try await client.from("chat_messages").select()
+                .eq("user_id", value: id.uuidString).order("created_at", ascending: false)
+                .limit(500).execute().value
+            let cards: [PlanProposal] = try await client.from("plan_proposals")
+                .select("proposal_id:id,chat_message_id,kind,summary,changes,status,resolved_at")
+                .eq("user_id", value: id.uuidString).not("chat_message_id", operator: .is, value: "null")
+                .order("created_at", ascending: false).limit(500).execute().value
+            messages = Array(fetched.reversed())
+            proposals = Dictionary(cards.map { ($0.chatMessageId, $0) }, uniquingKeysWith: { first, _ in first })
             errorMessage = nil
         } catch {
             errorMessage = "Unable to load chat history. Please try again."
         }
     }
 
-    /// Sends a user message to the `chat-adjust` Edge Function via SSE streaming.
-    ///
-    /// - Appends an optimistic user bubble immediately (rolled back on error).
-    /// - Streams the assistant reply token-by-token into `streamingMessage`.
-    /// - On stream completion, promotes the accumulated text to a permanent `ChatMessage`.
-    /// - On any error, rolls back the optimistic bubble and sets `errorMessage`.
-    ///
-    /// - Parameter text: The message text (max 1000 chars, enforced in the UI).
-    func sendMessage(_ text: String) async {
-        guard !isLoading else { return }
+    /// An empty intake request starts a conversation without inventing a user message.
+    func sendMessage(_ text: String, intake: Bool = false) async {
+        guard !isLoading, resolving == nil else { return }
+        isLoading = true
+        errorMessage = nil
+        defer {
+            isLoading = false
+            streamingMessage = nil
+            statusMessage = nil
+        }
 
-        // Fetch the current session for the user ID and JWT.
-        // `client.auth.session` also triggers the SDK's silent token refresh.
-        guard let session = try? await client.auth.session else {
+        guard let session = try? await client.auth.session,
+              let url = URL(string: "\(Configuration.supabaseURL)/functions/v1/chat-adjust") else {
             errorMessage = "Unable to send message. Please sign in again."
             return
         }
-
-        let userId = session.user.id
-        let token = session.accessToken
-
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-
-        // --- Optimistic user bubble ---
-        // Appended immediately so the UI responds before the network round-trip.
-        let optimisticMessage = ChatMessage(
-            id: UUID(),
-            userId: userId,
-            role: "user",
-            content: text,
-            createdAt: Date()
-        )
-        messages.append(optimisticMessage)
-
+        let optimistic = ChatMessage(id: UUID(), userId: session.user.id, role: "user", content: text, createdAt: Date())
+        if !intake { messages.append(optimistic) }
         do {
-            // Build the SSE request to the chat-adjust edge function.
-            let urlString = "\(Configuration.supabaseURL)/functions/v1/chat-adjust"
-            guard let url = URL(string: urlString) else {
-                throw URLError(.badURL)
-            }
-
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: url, timeoutInterval: 180)
             request.httpMethod = "POST"
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
             request.setValue(Configuration.supabaseAnonKey, forHTTPHeaderField: "apikey")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            request.httpBody = try JSONEncoder().encode(["message": text])
-
-            // Open the streaming connection.
-            // URLSession.shared default 60s timeout comfortably covers a 400-token completion.
+            request.setValue("2", forHTTPHeaderField: "X-Dromos-Stream-Version")
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            let body = StreamRequest(message: intake ? nil : text, intake: intake ? true : nil)
+            request.httpBody = try encoder.encode(body)
             let (bytes, response) = try await URLSession.shared.bytes(for: request)
-
-            // Validate HTTP status before touching the stream.
-            guard let httpResponse = response as? HTTPURLResponse,
-                  httpResponse.statusCode == 200 else {
-                throw URLError(.badServerResponse)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 429 {
+                struct Limit: Decodable { let error: String }
+                errorMessage = "You've reached today's Coach limit. Try again tomorrow."
+                for try await line in bytes.lines {
+                    if let limit = try? JSONDecoder().decode(Limit.self, from: Data(line.utf8)) {
+                        errorMessage = limit.error
+                    }
+                }
             }
-
-            // Signal stream start — UI can show the streaming bubble immediately.
+            guard status == 200 else { throw URLError(.badServerResponse) }
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            var card: PlanProposal?
+            var event = ""
+            var finished = false
             streamingMessage = ""
-
-            // Consume the SSE line stream.
             for try await line in bytes.lines {
-                // SSE format: "data: <payload>" or blank separator lines.
-                guard !line.isEmpty, line.hasPrefix("data: ") else { continue }
-
-                let payload = String(line.dropFirst("data: ".count)).trimmingCharacters(in: .whitespaces)
-
-                // [DONE] signals the end of the OpenAI stream.
-                if payload == "[DONE]" { break }
-
-                // Parse the chunk — failures are non-fatal (heartbeats, unknown fields).
-                guard let data = payload.data(using: .utf8),
-                      let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) else {
-                    // Log malformed chunk but continue — stream integrity is server-side.
-                    print("[ChatService] Skipping unparseable SSE chunk: \(payload.prefix(80))")
+                if line.hasPrefix("event: ") {
+                    event = String(line.dropFirst(7))
                     continue
                 }
-
-                // Append the token fragment to the live streaming bubble.
-                if let content = chunk.choices?.first?.delta?.content {
-                    streamingMessage = (streamingMessage ?? "") + content
+                guard line.hasPrefix("data: ") else { continue }
+                let payload = line.dropFirst(6)
+                if payload == "[DONE]" { finished = true; break }
+                let data = Data(payload.utf8)
+                switch event {
+                case "proposal":
+                    card = try decoder.decode(PlanProposal.self, from: data)
+                case "status":
+                    let status = try decoder.decode(StreamStatus.self, from: data)
+                    if status.phase == "preparing_plan" && (streamingMessage?.isEmpty ?? true) {
+                        statusMessage = "Preparing your plan..."
+                    }
+                case "":
+                    let chunk = try decoder.decode(StreamChunk.self, from: data)
+                    if let content = chunk.choices.first?.delta.content, !content.isEmpty {
+                        statusMessage = nil
+                        streamingMessage?.append(content)
+                    }
+                default:
+                    break
                 }
+                event = ""
             }
-
-            // --- Stream complete: promote to a permanent message ---
-            // Guard against zero-chunk completions (model returned nothing, stream closed
-            // immediately after [DONE]). Without this, we'd append an empty grey bubble.
-            guard let final = streamingMessage, !final.isEmpty else {
-                streamingMessage = nil
-                messages.removeAll { $0.id == optimisticMessage.id }
-                errorMessage = "The coach didn't respond. Please try again."
-                return
+            guard finished, let final = streamingMessage, !final.isEmpty else { throw URLError(.cannotParseResponse) }
+            if var card {
+                for key in Array(proposals.keys) where proposals[key]?.status == "pending" {
+                    proposals[key]?.status = "superseded"
+                }
+                card.status = "pending"
+                proposals[card.chatMessageId] = card
             }
-            let assistantMessage = ChatMessage(
-                id: UUID(),
-                userId: userId,
-                role: "assistant",
-                content: final,
-                createdAt: Date()
-            )
-            messages.append(assistantMessage)
-            streamingMessage = nil
-            errorMessage = nil
-
+            messages.append(ChatMessage(id: card?.chatMessageId ?? UUID(), userId: session.user.id,
+                                        role: "assistant", content: final, createdAt: Date()))
         } catch {
-            // --- Error rollback ---
-            // Discard any partial stream state and remove the optimistic user bubble.
-            streamingMessage = nil
-            messages.removeAll { $0.id == optimisticMessage.id }
-            errorMessage = "Failed to send message. Please try again."
+            messages.removeAll { $0.id == optimistic.id }
+            if errorMessage == nil { errorMessage = "The Coach couldn't finish. Please try again." }
         }
     }
 
-    /// Deletes all chat messages for the current user from `chat_messages`
-    /// and clears the local `messages` array.
-    ///
-    /// This is permitted by the "Users can delete own messages" RLS policy.
-    func clearHistory() async {
-        guard let userId = try? await client.auth.session.user.id else {
-            errorMessage = "Unable to clear history. Please sign in again."
-            return
-        }
-
-        isLoading = true
+    func resolve(_ proposal: PlanProposal, action: ProposalAction) async -> Bool {
+        guard resolving == nil, !isLoading else { return false }
+        resolving = proposal.id
+        defer { resolving = nil }
         errorMessage = nil
-        defer { isLoading = false }
         do {
-            try await client
-                .from("chat_messages")
-                .delete()
-                .eq("user_id", value: userId)
-                .execute()
+            struct Resolution: Decodable { let status: String }
+            let result: Resolution = try await client.functions.invoke("apply-plan-proposal",
+                options: FunctionInvokeOptions(body: ["proposal_id": proposal.id.uuidString, "action": action.rawValue]))
+            proposals[proposal.chatMessageId]?.status = result.status
+            proposals[proposal.chatMessageId]?.resolvedAt = Date()
+            return action != .dismiss
+        } catch {
+            if let failure = error as? FunctionsError, case .httpError(409, _) = failure {
+                proposals[proposal.chatMessageId]?.status = "stale"
+                errorMessage = "Plan changed. Ask the Coach again."
+                return true
+            }
+            errorMessage = "Unable to update this proposal. Try again."
+            return false
+        }
+    }
 
+    func clearHistory() async {
+        guard let id = client.auth.currentUser?.id, !isLoading, resolving == nil else { return }
+        do {
+            try await client.from("chat_messages").delete().eq("user_id", value: id.uuidString).execute()
             messages = []
-            errorMessage = nil
+            proposals = [:]
         } catch {
             errorMessage = "Unable to clear chat history. Please try again."
         }

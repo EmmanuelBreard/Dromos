@@ -1,22 +1,9 @@
-//
-//  EmptyHomeHero.swift
-//  Dromos
-//
-//  DRO-236 — Phase 4 of DRO-231.
-//  Empty-state hero for the Home/Today tab when the user has no plan yet.
-//  Centers the Dromos mark, a headline, supporting body copy, and a primary CTA
-//  that triggers the plan-generation flow.
-//
-
+// EmptyHomeHero.swift
 import SwiftUI
 
-/// Empty-state hero shown on the Home tab when the user has no active plan.
-///
-/// Layout: vertically centered Dromos logo, headline, body copy, and a primary
-/// "Generate plan" button. The CTA is wired through `onGeneratePlan` so the
-/// caller decides what flow to present (sheet, navigation, etc.).
 struct EmptyHomeHero: View {
-    let onGeneratePlan: () -> Void
+    var isPlanFinished: Bool = false
+    let openCoach: () -> Void
 
     var body: some View {
         VStack(spacing: 20) {
@@ -31,20 +18,22 @@ struct EmptyHomeHero: View {
                 .foregroundColor(.accentColor)
 
             // Headline
-            Text("Generate your first plan")
+            Text(isPlanFinished ? "Plan complete" : "Build your first plan")
                 .font(.title)
                 .fontWeight(.bold)
                 .multilineTextAlignment(.center)
 
             // Body copy
-            Text("Tell us your race goal and we'll build a tailored plan around the time you have.")
+            Text(isPlanFinished
+                ? "Your last plan has ended. Talk to your Coach to build a new plan from your recent workouts."
+                : "Tell us your race goal and we'll build a tailored plan around the time you have.")
                 .font(.body)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 8)
 
             // Primary CTA — uses DromosButton for visual consistency with Auth.
-            DromosButton(title: "Generate plan", action: onGeneratePlan)
+            DromosButton(title: "Talk to Coach", action: openCoach)
                 .padding(.top, 8)
 
             Spacer(minLength: 0)
@@ -58,6 +47,6 @@ struct EmptyHomeHero: View {
 // MARK: - Previews
 
 #Preview("EmptyHomeHero") {
-    EmptyHomeHero(onGeneratePlan: {})
+    EmptyHomeHero(openCoach: {})
         .background(Color.pageSurface)
 }

@@ -119,6 +119,7 @@ struct PlanSession: Codable, Identifiable {
     var orderInDay: Int
     let feedback: String?
     let matchedActivityId: UUID?
+    let matchedWorkoutId: UUID?
     let structure: SessionStructure?
 
     // MARK: - Computed Properties
@@ -169,6 +170,10 @@ struct PlanSession: Codable, Identifiable {
 
     /// Formatted duration string (e.g., "60 min", "1h 30 min").
     var formattedDuration: String {
+        Self.formatDuration(minutes: durationMinutes)
+    }
+
+    static func formatDuration(minutes durationMinutes: Int) -> String {
         let hours = durationMinutes / 60
         let minutes = durationMinutes % 60
 
@@ -187,7 +192,7 @@ struct PlanSession: Codable, Identifiable {
         if minutes >= 60 {
             let h = minutes / 60
             let m = minutes % 60
-            return m == 0 ? "\(h)h" : "\(h)h\(m)"
+            return m == 0 ? "\(h)h" : "\(h)h\(String(format: "%02d", m))"
         }
         return "\(minutes)'"
     }
@@ -208,6 +213,7 @@ struct PlanSession: Codable, Identifiable {
         orderInDay: Int,
         feedback: String?,
         matchedActivityId: UUID?,
+        matchedWorkoutId: UUID? = nil,
         structure: SessionStructure? = nil
     ) {
         self.id = id
@@ -222,6 +228,7 @@ struct PlanSession: Codable, Identifiable {
         self.orderInDay = orderInDay
         self.feedback = feedback
         self.matchedActivityId = matchedActivityId
+        self.matchedWorkoutId = matchedWorkoutId
         self.structure = structure
     }
 }
@@ -252,6 +259,7 @@ struct PlanWeek: Codable, Identifiable {
     var startDateAsDate: Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.date(from: startDate)
     }
 
@@ -310,6 +318,7 @@ struct TrainingPlan: Codable, Identifiable {
     var startDateAsDate: Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.date(from: startDate)
     }
 
@@ -318,10 +327,27 @@ struct TrainingPlan: Codable, Identifiable {
         guard let raceDate = raceDate else { return nil }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.date(from: raceDate)
     }
 
     // MARK: - Navigation Helpers
+
+    /// Returns true when the plan's last week and race date are both before today.
+    func isFinished(asOf date: Date = Date()) -> Bool {
+        let calendar = Calendar.current
+        let startOfToday = calendar.startOfDay(for: date)
+        if let race = raceDateAsDate, calendar.startOfDay(for: race) >= startOfToday {
+            return false
+        }
+        guard let lastWeek = planWeeks.max(by: { $0.weekNumber < $1.weekNumber }),
+              let anchor = lastWeek.startDateAsDate else {
+            return true
+        }
+        let lastWeekStart = Weekday.monday.date(relativeTo: anchor)
+        let afterLastWeek = calendar.date(byAdding: .day, value: 7, to: lastWeekStart) ?? lastWeekStart
+        return startOfToday >= afterLastWeek
+    }
 
     /// Calculates which week index contains today's date.
     /// Falls back to Week 1 (index 0) if before plan start, last week if after plan end.
@@ -336,7 +362,8 @@ struct TrainingPlan: Codable, Identifiable {
 
         // Find week containing today
         for (index, week) in planWeeks.enumerated() {
-            guard let weekStart = week.startDateAsDate else { continue }
+            guard let anchor = week.startDateAsDate else { continue }
+            let weekStart = Weekday.monday.date(relativeTo: anchor)
             let nextWeekStart = calendar.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
 
             if today >= weekStart && today < nextWeekStart {

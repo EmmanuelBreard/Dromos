@@ -11,9 +11,11 @@ import SwiftUI
 /// Manages the root view based on authentication state.
 @main
 struct DromosApp: App {
+    private let health = HealthKitService()
+
     var body: some Scene {
         WindowGroup {
-            RootView()
+            RootView(health: health)
         }
     }
 }

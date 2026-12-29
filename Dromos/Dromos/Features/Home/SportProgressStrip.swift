@@ -15,7 +15,7 @@ import SwiftUI
 ///   - 4pt tall track with an accent fill capped at 100% (overshoot is visually clamped
 ///     but the numbers remain honest).
 ///
-/// Pure presentational view — no Strava / PlanService dependency. The data layer
+/// Pure presentational view — no HealthKit / PlanService dependency. The data layer
 /// (`PlanService.weeklySportTotals`) computes the totals and the Home screen wires
 /// them in.
 struct SportProgressStrip: View {

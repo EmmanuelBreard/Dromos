@@ -82,8 +82,8 @@ final class StructureRenderSnapshotTests: XCTestCase {
                 WorkoutSegment(label: "warmup", distanceMeters: 400, pace: "slow"),
                 WorkoutSegment(
                     label: "repeat",
-                    repeats: 10,
                     restSeconds: 15,
+                    repeats: 10,
                     segments: [
                         WorkoutSegment(label: "work", distanceMeters: 100, pace: "quick")
                     ]
@@ -105,8 +105,8 @@ final class StructureRenderSnapshotTests: XCTestCase {
                     segments: [
                         WorkoutSegment(
                             label: "repeat",
-                            repeats: 4,
                             restSeconds: 15,
+                            repeats: 4,
                             segments: [
                                 WorkoutSegment(label: "work", distanceMeters: 100, pace: "medium")
                             ]
@@ -156,7 +156,7 @@ final class StructureRenderSnapshotTests: XCTestCase {
         let legacy = svc.flattenedSegments(for: tpl.templateId)  // empty since not in bundle
         // Build the legacy expected from the in-memory template directly.
         let expected: [FlatSegment] = [
-            FlatSegment(label: "work", durationMinutes: 120, intensityPct: 62,
+            FlatSegment(label: "Endurance", durationMinutes: 120, intensityPct: 62,
                         distanceMeters: nil, pace: nil, isRecovery: false)
         ]
         let structure = svc.materialize(template: tpl)
@@ -174,14 +174,14 @@ final class StructureRenderSnapshotTests: XCTestCase {
         let structFlat = svc.flattenedSegments(structure: structure, sport: "bike",
                                                ftp: ftp, vma: nil, css: nil, maxHr: nil)
         XCTAssertEqual(structFlat.count, 9)
-        XCTAssertEqual(structFlat[0].label, "warmup")
+        XCTAssertEqual(structFlat[0].label, "Warm-up")
         XCTAssertEqual(structFlat[0].intensityPct, 50)
-        XCTAssertEqual(structFlat[1].label, "work")
+        XCTAssertEqual(structFlat[1].label, "Threshold")
         XCTAssertEqual(structFlat[1].intensityPct, 95)
-        XCTAssertEqual(structFlat[2].label, "recovery")
+        XCTAssertEqual(structFlat[2].label, "Recovery")
         XCTAssertEqual(structFlat[2].intensityPct, 50)
         XCTAssertEqual(structFlat[2].isRecovery, true)
-        XCTAssertEqual(structFlat[8].label, "cooldown")
+        XCTAssertEqual(structFlat[8].label, "Cool-down")
         XCTAssertEqual(structFlat[8].intensityPct, 45)
     }
 
@@ -212,10 +212,11 @@ final class StructureRenderSnapshotTests: XCTestCase {
         // warmup + 10×work + 9×rest (between iterations) + cooldown = 21
         XCTAssertEqual(structFlat.count, 21)
         // work segments at intensity 70 (rpe 7 × 10)
-        let workIntensities = structFlat.filter { $0.label == "work" }.map { $0.intensityPct }
+        let workIntensities = structFlat.filter { $0.label == "Threshold" }.map { $0.intensityPct }
+        XCTAssertEqual(workIntensities.count, 10)
         XCTAssertTrue(workIntensities.allSatisfy { $0 == 70 })
         // 9 inter-repeat rest segments
-        XCTAssertEqual(structFlat.filter { $0.label == "rest" }.count, 9)
+        XCTAssertEqual(structFlat.filter { $0.label == "Rest" }.count, 9)
     }
 
     func test_swimTempoNested_3levelExpansion() {
@@ -227,9 +228,9 @@ final class StructureRenderSnapshotTests: XCTestCase {
         let flat = svc.flattenedSegments(structure: structure, sport: "swim",
                                          ftp: nil, vma: nil, css: nil, maxHr: nil)
         XCTAssertEqual(flat.count, 25)
-        XCTAssertEqual(flat.filter { $0.label == "work" }.count, 12)
-        XCTAssertEqual(flat.filter { $0.label == "rest" }.count, 9)        // 3 outer × 3 inner-rests
-        XCTAssertEqual(flat.filter { $0.label == "recovery" }.count, 2)    // between outer iters
+        XCTAssertEqual(flat.filter { $0.label == "Steady" }.count, 12)
+        XCTAssertEqual(flat.filter { $0.label == "Rest" }.count, 9)        // 3 outer × 3 inner-rests
+        XCTAssertEqual(flat.filter { $0.label == "Recovery" }.count, 2)    // between outer iters
     }
 
     // MARK: - Edge cases
@@ -253,7 +254,7 @@ final class StructureRenderSnapshotTests: XCTestCase {
     func test_athleteMissingMaxHr_hrZoneShowsFallbackLabel() {
         let str = svc.displayString(for: .hrZone(value: 3), sport: "run",
                                     ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(str, "Z3 (set max HR in profile)")
+        XCTAssertEqual(str, "Z3 HR (set max HR in profile)")
     }
 
     func test_targetNil_intensityIsNil_displayIsNil() {

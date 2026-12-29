@@ -14,15 +14,12 @@ import SwiftUI
 /// - The session's display name in title case.
 /// - `CoachFeedbackBlock` (handles all 3 states internally — filled / loading / missing).
 /// - `ActualMetricsView` — sport-specific horizontal metric row (duration, distance, pace/speed, HR, power).
-/// - Optional `StravaRouteMapView` when the activity has a `summaryPolyline` (outdoor runs / rides).
-/// - A bottom disclosure button revealing the original planned workout (`WorkoutShape`
-///   + `WorkoutStepList`) without the rationale paragraph.
-///
-/// The disclosure is the only interactive element on the card. The card itself is **not**
-/// tappable — same rule as `TodayPlannedCard`.
+/// - Recorded segments when available, otherwise kilometer splits.
+/// - Optional `WorkoutRouteMapView` when the activity has a `summaryPolyline` (outdoor runs / rides).
+/// - Optional planned workout disclosure.
 struct TodayCompletedCard: View {
     let session: PlanSession
-    let activity: StravaActivity
+    let activity: WorkoutActivity
     let template: WorkoutTemplate?
     let ftp: Int?
     let vma: Double?
@@ -32,55 +29,29 @@ struct TodayCompletedCard: View {
 
     @State private var showPlannedWorkout = false
 
-    /// Strava lap data for the completed activity, fetched asynchronously via `.task(id: activity.id)`.
-    /// Empty until the fetch resolves; empty on error (StravaService swallows errors defensively).
-    @State private var laps: [StravaLap] = []
-
-    /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
-    @StateObject private var stravaService = StravaService()
-
     private let workoutLibrary = WorkoutLibraryService.shared
 
     // MARK: - Derived data
-
-    private var segments: [FlatSegment] {
-        workoutLibrary.flattenedSegments(
-            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
-        )
-    }
-
-    private var steps: [StepSummary] {
-        workoutLibrary.stepSummaries(
-            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
-        )
-    }
-
-    /// Whether to render the segment graph between `ActualMetricsView` and the optional map.
-    ///
-    /// Hidden when:
-    /// - Fewer than 2 laps (no laps fetched yet, error, or single-lap activity).
-    /// - Brick sessions — V1 intentionally skips multi-sport activities (DRO-223 spec).
-    private var shouldShowSegmentGraph: Bool {
-        guard laps.count >= 2 else { return false }
-        return session.sport.caseInsensitiveCompare("brick") != .orderedSame
-    }
 
     /// Heuristic that tells `CoachFeedbackBlock` whether to render the silent skeleton.
     /// True iff: feedback is still nil AND the matcher has linked this activity to the
     /// session (so the edge function has been kicked off and a row is in flight).
     private var shouldExpectFeedback: Bool {
-        session.feedback == nil && session.matchedActivityId == activity.id
+        session.feedback == nil && session.matchedWorkoutId == activity.id
     }
 
     // MARK: - Body
 
     var body: some View {
+        let minutes = workoutLibrary.resolvedDurationMinutes(
+            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+        )
         VStack(alignment: .leading, spacing: 16) {
             header
 
             HStack(spacing: 8) {
                 Image(systemName: session.sportIcon)
-                Text("\(session.displayName) - \(PlanSession.formatCompactDuration(minutes: session.durationMinutes))")
+                Text("\(session.displayName) - \(PlanSession.formatCompactDuration(minutes: minutes))")
             }
             .font(.title2)
             .fontWeight(.bold)
@@ -88,45 +59,19 @@ struct TodayCompletedCard: View {
             .foregroundColor(.primary)
 
             CoachFeedbackBlock(
-                feedback: session.feedback,
+                feedback: session.matchedWorkoutId == activity.id ? session.feedback : nil,
                 isLoading: shouldExpectFeedback
             )
 
-            ActualMetricsView(activity: activity)
+            CompletedActivityMetrics(activity: activity, vma: vma, ftp: ftp, css: css, maxHr: maxHr)
 
-            // Segment graph — rendered only when laps are available and sport is not brick.
-            // Laps are fetched asynchronously; the view is simply absent while the array is empty.
-            if shouldShowSegmentGraph {
-                CompletedSegmentGraphView(
-                    laps: laps,
-                    sport: session.sport,
-                    vma: vma,
-                    ftp: ftp,
-                    css: css,
-                    maxHr: maxHr
-                )
-            }
-
-            if let polyline = activity.summaryPolyline, !polyline.isEmpty {
+            if let polyline = activity.routePolyline, !polyline.isEmpty {
                 mapBlock(polyline: polyline)
             }
 
-            disclosureButton
-
-            // TODO: WorkoutLibraryService.flattenedSegments/stepSummaries are not memoized.
-            // For ≤30-segment workouts this is sub-ms; revisit if profiling shows render cost on disclosure toggle.
-            if showPlannedWorkout {
-                // Strength sessions: no graph or step list when planned workout is disclosed (DRO-297).
-                // Mirrors the planned-state convention in TodayPlannedCard.
-                if session.sport.lowercased() != "strength" {
-                    if !segments.isEmpty {
-                        WorkoutShape(segments: segments)
-                    }
-                    if !steps.isEmpty {
-                        Divider()
-                        WorkoutStepList(steps: steps)
-                    }
-                }
+            if session.sport.lowercased() != "strength", session.structure != nil || template != nil {
+                disclosureButton
+                if showPlannedWorkout { plannedSegments }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -135,10 +80,25 @@ struct TodayCompletedCard: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(Color.cardSurface)
         )
-        // Re-fires whenever the matched activity changes (e.g. day swipe updates the card).
-        // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
-        .task(id: activity.id) {
-            laps = await stravaService.fetchLaps(activityId: activity.id)
+    }
+
+    @ViewBuilder
+    private var plannedSegments: some View {
+        // Strength sessions have no graph or step list (DRO-297).
+        if session.sport.lowercased() != "strength" {
+            let segments = workoutLibrary.flattenedSegments(
+                for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+            )
+            if !segments.isEmpty {
+                WorkoutShape(segments: segments)
+            }
+            let steps = workoutLibrary.stepSummaries(
+                for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+            )
+            if !steps.isEmpty {
+                Divider()
+                WorkoutStepList(steps: steps)
+            }
         }
     }
 
@@ -166,7 +126,7 @@ struct TodayCompletedCard: View {
     /// it reads as part of the same surface, not a banner above it.
     private func mapBlock(polyline: String) -> some View {
         ZStack(alignment: .bottomLeading) {
-            StravaRouteMapView(encodedPolyline: polyline)
+            WorkoutRouteMapView(encodedPolyline: polyline)
             mapOverlay
                 .padding(8)
         }
@@ -174,9 +134,9 @@ struct TodayCompletedCard: View {
 
     @ViewBuilder
     private var mapOverlay: some View {
-        let distance = activity.distance.map { ActivityFormatters.formatDistance(meters: $0) } ?? "—"
+        let distance = activity.distanceMeters.map { ActivityFormatters.formatDistance(meters: $0) } ?? "—"
         let elevationText: String? = {
-            guard let elev = activity.totalElevationGain, elev > 0 else { return nil }
+            guard let elev = activity.elevationGainMeters, elev > 0 else { return nil }
             return "+\(Int(elev.rounded()))m"
         }()
         let parts = [distance, elevationText].compactMap { $0 }.filter { $0 != "—" }
@@ -234,10 +194,10 @@ private let _sampleSession = PlanSession(
     notes: "VO2 max — keep recovery jogs honest.",
     orderInDay: 0,
     feedback: "Nailed the final two intervals — they were the same pace as the first. That's the fingerprint of a good VO2 day. Recovery jogs stayed honest. Easy spin tomorrow.",
-    matchedActivityId: UUID()
+    matchedActivityId: nil, matchedWorkoutId: UUID()
 )
 
-/// A canonical Strava polyline — short loop around a city block, decodes cleanly.
+/// A canonical HealthKit polyline — short loop around a city block, decodes cleanly.
 /// Source: Google's documented sample at maps.googleapis.com.
 private let _samplePolyline = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
 
@@ -247,26 +207,16 @@ private func makeActivity(
     averageWatts: Double? = nil,
     distance: Double? = 10500,
     elevationGain: Double? = 80
-) -> StravaActivity {
-    StravaActivity(
-        id: session.matchedActivityId ?? UUID(),
+) -> WorkoutActivity {
+    WorkoutActivity(
+        id: session.matchedWorkoutId ?? UUID(),
         userId: UUID(),
-        stravaActivityId: 12345,
-        sportType: session.sport.capitalized,
-        normalizedSport: session.sport.lowercased(),
-        name: "Morning session",
-        startDate: Date(),
-        startDateLocal: Date(),
-        elapsedTime: 3120,
-        movingTime: 3120,
-        distance: distance,
-        totalElevationGain: elevationGain,
-        averageSpeed: 3.36,
-        averageHeartrate: 162,
-        averageWatts: averageWatts,
-        isManual: false,
-        summaryPolyline: polyline,
-        createdAt: Date()
+        externalId: UUID().uuidString,
+        activityType: session.sport, normalizedSport: session.sport, name: "Morning session",
+        startDate: Date(), endDate: Date(), startDateLocal: "2026-03-10T09:00:00",
+        durationSeconds: 3120, elapsedSeconds: 3120, distanceMeters: distance,
+        averageHeartrate: 162, averageSpeed: 3.36, averageWatts: averageWatts,
+        elevationGainMeters: elevationGain, routePolyline: polyline
     )
 }
 
@@ -311,7 +261,7 @@ private func makeActivity(
         notes: nil,
         orderInDay: 0,
         feedback: nil,
-        matchedActivityId: UUID()
+        matchedActivityId: nil, matchedWorkoutId: UUID()
     )
     return ScrollView {
         TodayCompletedCard(
@@ -370,7 +320,7 @@ private func makeActivity(
         notes: "Aerobic recovery swim — smooth catch.",
         orderInDay: 0,
         feedback: "Stroke rate held steady. Sighting drills paid off — heading was clean across the bay.",
-        matchedActivityId: UUID()
+        matchedActivityId: nil, matchedWorkoutId: UUID()
     )
     return ScrollView {
         TodayCompletedCard(
@@ -404,7 +354,7 @@ private func makeActivity(
         notes: "Long Z2 — keep HR drift under 5%.",
         orderInDay: 0,
         feedback: "Solid endurance. HR was steady through hour 2 then crept up — fueling is the next lever. Try a gel every 45'.",
-        matchedActivityId: UUID()
+        matchedActivityId: nil, matchedWorkoutId: UUID()
     )
     return ScrollView {
         TodayCompletedCard(

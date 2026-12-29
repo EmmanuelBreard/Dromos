@@ -14,12 +14,10 @@ set -euo pipefail
 PROJECT_REF="cumbrfnguykvxhvdelru"
 FUNCTIONS_DIR="supabase/functions"
 
-# List of all deployable functions
+# Default rollout excludes legacy endpoints used by older builds.
 ALL_FUNCTIONS=(
-  "generate-plan"
-  "strava-auth"
-  "strava-sync"
   "chat-adjust"
+  "apply-plan-proposal"
   "session-feedback"
   "import-plan"
 )

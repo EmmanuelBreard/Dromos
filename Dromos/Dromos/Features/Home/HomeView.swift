@@ -8,7 +8,7 @@
 
 import SwiftUI
 
-/// Today screen ("Home" tab).
+/// Today tab.
 ///
 /// Top → bottom layout:
 /// 1. `SportProgressStrip` — week-to-date completion vs. plan, by sport.
@@ -24,16 +24,15 @@ import SwiftUI
 ///
 /// Lifecycle:
 /// - `.task` → first load.
-/// - `.onChange(stravaService.isSyncing)` → re-load completion + totals when a sync finishes.
-/// - `.onChange(homeReset)` → tab re-tap forces a Strava sync + refetch + scroll-to-top.
-/// - `.refreshable` → pull-to-refresh triggers `stravaService.syncActivities()`.
+/// - `.onChange(homeReset)` → tab re-tap forces a HealthKit sync + refetch + scroll-to-top.
+/// - `.refreshable` → pull-to-refresh triggers `refresh()`.
 ///
 /// No `.toolbar` — Today is a "look at it, go do it" surface, not an editor.
 struct HomeView: View {
     @ObservedObject var authService: AuthService
     @ObservedObject var planService: PlanService
     @ObservedObject var profileService: ProfileService
-    @ObservedObject var stravaService: StravaService
+    @ObservedObject var repository: ActivityRepository
     @Binding var homeReset: Bool
 
     /// Per-session completion status, keyed by `PlanSession.id`. Recomputed whenever
@@ -43,27 +42,22 @@ struct HomeView: View {
     /// Per-sport (done, total) minutes for the current week. Drives the top progress strip.
     @State private var sportTotals: [String: (done: Int, total: Int)] = [:]
 
-    /// Cached fetch of this week's Strava activities. Kept in state so multi-card render
+    /// Cached fetch of this week's HealthKit activities. Kept in state so multi-card render
     /// passes don't re-hit Supabase between completion lookups.
-    @State private var activities: [StravaActivity] = []
+    @State private var activities: [WorkoutActivity] = []
 
-    /// Unscheduled Strava activities for the current week, grouped by `startOfDay`.
+    /// Unscheduled HealthKit activities for the current week, grouped by `startOfDay`.
     /// Populated by `loadCompletionAndTotals()` via `SessionMatcher.matchWithUnscheduled`.
-    /// Only swim / bike / run activities that were NOT matched to a planned session appear here.
-    /// Manual entries are always unscheduled (never consumed by matching) and surface here too.
-    @State private var unscheduledByDay: [Date: [StravaActivity]] = [:]
+    @State private var unscheduledByDay: [Date: [WorkoutActivity]] = [:]
 
-    /// Drives the sheet presentation of `PlanGenerationView` from `EmptyHomeHero`'s CTA.
-    /// PlanGenerationView owns its own services and dismisses itself on success — when
-    /// generation completes, `planService.trainingPlan` flips to non-nil and the empty
-    /// branch naturally retreats.
-    @State private var showPlanGeneration = false
+    var openCoach: () -> Void = {}
+    var refresh: () async -> Void = {}
 
     /// Day currently previewed in the today-hero slot via the WeekDayStrip pills.
     /// `nil` is the default and means "today is selected" — the hero behaves as before.
     /// Set non-nil when the user taps a non-today pill; the hero swaps to that day's
     /// session(s) using the existing card components driven off `effectiveSelectedDay`.
-    /// Preserved across pull-to-refresh and Strava-sync events; reset to nil only by
+    /// Preserved across pull-to-refresh and HealthKit-sync events; reset to nil only by
     /// tab re-tap (`homeReset`) or by tapping today / re-tapping the selected pill.
     @State private var selectedDay: Weekday? = nil
 
@@ -99,8 +93,13 @@ struct HomeView: View {
     /// or the index is out of bounds (defensive — should not happen in practice).
     // TODO(DRO-241): cache this — body eval calls it multiple times per render and each
     // call is O(N) over plan weeks. Pass as a parameter or memoize on plan.id change.
+    private var activePlan: TrainingPlan? {
+        guard let plan = planService.trainingPlan, !plan.isFinished() else { return nil }
+        return plan
+    }
+
     private var currentWeek: PlanWeek? {
-        guard let plan = planService.trainingPlan else { return nil }
+        guard let plan = activePlan else { return nil }
         let idx = plan.currentWeekIndex()
         guard plan.planWeeks.indices.contains(idx) else { return nil }
         return plan.planWeeks[idx]
@@ -118,7 +117,10 @@ struct HomeView: View {
             ScrollViewReader { scrollProxy in
                 ScrollView {
                     VStack(spacing: 24) {
-                        if let _ = planService.trainingPlan {
+                        if let message = repository.errorMessage ?? repository.feedbackMessage {
+                            Text(message).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if activePlan != nil {
                             SportProgressStrip(totals: sportTotalsForStrip())
                             WeekDayStrip(
                                 days: weekPills(selected: selectedDay),
@@ -139,7 +141,7 @@ struct HomeView: View {
                             //
                             // `.animation(_, value:)` is scoped to `effectiveSelectedDay`
                             // so the transition fires only on day changes, not on
-                            // unrelated state updates (Strava sync, plan reload). This
+                            // unrelated state updates (HealthKit sync, plan reload). This
                             // keeps animation transactions out of the WeekDayStrip, which
                             // remains a sibling OUTSIDE this wrapper and stays pinned.
                             // The date label IS now expected to animate with the hero —
@@ -171,7 +173,11 @@ struct HomeView: View {
                         } else {
                             // Empty state takes the whole canvas — strip + week-strip are hidden
                             // because the user has no plan to derive them from.
-                            EmptyHomeHero(onGeneratePlan: { showPlanGeneration = true })
+                            EmptyHomeHero(isPlanFinished: planService.trainingPlan?.isFinished() ?? false, openCoach: openCoach)
+                            if !activities.isEmpty {
+                                Text("Recent workouts").font(.headline)
+                                unscheduledCards(activities)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -198,25 +204,13 @@ struct HomeView: View {
                 }
                 .background(Color.pageSurface)
                 .refreshable {
-                    await stravaService.syncActivities()
-                }
-                .sheet(isPresented: $showPlanGeneration) {
-                    // PlanGenerationView owns its own PlanService/ProfileService/StravaService
-                    // (@StateObject inside). On successful generation, `authService.hasPlan` flips
-                    // and `planService.trainingPlan` becomes non-nil — at which point the empty
-                    // branch retreats. The view dismisses itself on success.
-                    PlanGenerationView(authService: authService)
+                    await refresh()
                 }
                 .task {
                     await loadCompletionAndTotals()
                 }
-                .onChange(of: stravaService.isSyncing) { _, isSyncing in
-                    // When a sync finishes (isSyncing flips false), refetch the visible-week
-                    // activities + recompute completion + totals. Avoids stale UI after pull-to-
-                    // refresh, foreground-resume syncs, or homeReset re-taps.
-                    if !isSyncing {
-                        Task { await loadCompletionAndTotals() }
-                    }
+                .onChange(of: repository.revision) { _, _ in
+                    Task { await loadCompletionAndTotals() }
                 }
                 .onChange(of: homeReset) { _, _ in
                     // Tab re-tap: compute slide direction from current effective day →
@@ -235,20 +229,20 @@ struct HomeView: View {
                         // render pass — outgoing view's transition re-captures with the
                         // new swipeDirection BEFORE the .id() swap (DRO-247 QA fix).
                         await MainActor.run { selectedDay = nil }
-                        await stravaService.syncActivities()
+                        await refresh()
                         await loadCompletionAndTotals()
                         await MainActor.run {
                             withAnimation { scrollProxy.scrollTo("top", anchor: .top) }
                         }
                     }
                 }
-                .onChange(of: planService.trainingPlan?.id) { _, _ in
+                .onChange(of: planService.revision) { _, _ in
                     // Plan swapped (e.g., regeneration) — invalidate completion cache and refetch.
                     Task { await loadCompletionAndTotals() }
                 }
                 // Without this, an invisible NavigationStack bar still negotiates safe-area
                 // insets — and a `Map` view anywhere in the scroll content (e.g.
-                // `StravaRouteMapView` inside `TodayCompletedCard`) causes the bar to inflate
+                // `WorkoutRouteMapView` inside `TodayCompletedCard`) causes the bar to inflate
                 // its top inset by ~54pt, pushing the SportProgressStrip down on days that
                 // render a polyline. Hiding the bar removes the negotiation entirely.
                 .toolbar(.hidden, for: .navigationBar)
@@ -263,7 +257,7 @@ struct HomeView: View {
     /// has tapped a pill in the WeekDayStrip):
     /// - empty day + no unscheduled → rest
     /// - empty day + unscheduled → rest card + unscheduled card(s) below
-    /// - race-day flag → race card (unscheduled hidden — race takeover wins)
+    /// - race-day flag → race card
     /// - exactly 1 planned session (no unscheduled) → single planned/completed/missed card
     /// - exactly 1 planned session + unscheduled → standalone planned card (keeps its tag)
     ///   + unscheduled card(s) stacked below
@@ -294,14 +288,12 @@ struct HomeView: View {
             // the canvas. raceObjective falls back to the session.type when no plan-level
             // objective is captured (matches CalendarView behavior).
             //
-            // Race-day takeover: when the day contains a race session, render the race
-            // card alone. Unscheduled activities are intentionally suppressed — the race
-            // takeover is total (shake-outs, bonus rides, etc. are hidden on race day).
             RaceDayCardView(
                 raceObjective: race.type,
                 template: workoutLibrary.template(for: race.templateId),
                 notes: race.notes
             )
+            unscheduledCards(dayUnscheduled)
         } else if daysSessions.count == 1 {
             // Single planned session — always rendered standalone so it keeps its status
             // treatment (CompletedTag / missed red-border+dim / planned CTA + rationale +
@@ -327,7 +319,7 @@ struct HomeView: View {
         }
     }
 
-    /// Returns the unscheduled Strava activities for a given weekday, looked up from
+    /// Returns the unscheduled HealthKit activities for a given weekday, looked up from
     /// `unscheduledByDay` using the weekday's resolved calendar date.
     ///
     /// Resolution mirrors `loadCompletionAndTotals()`: weekday → calendar date via
@@ -338,7 +330,7 @@ struct HomeView: View {
     /// - `currentWeek` is nil (no plan loaded).
     /// - The weekday's date cannot be resolved (no `weekStart`).
     /// - No unscheduled activities exist for that day.
-    private func unscheduledActivities(for weekday: Weekday) -> [StravaActivity] {
+    private func unscheduledActivities(for weekday: Weekday) -> [WorkoutActivity] {
         guard let weekStart = currentWeek?.startDateAsDate else { return [] }
         let date = weekday.date(relativeTo: weekStart)
         let dayStart = calendar.startOfDay(for: date)
@@ -349,7 +341,7 @@ struct HomeView: View {
     /// `UnscheduledTag`, no sequence badge). Used by the rest-day and single-planned-session
     /// hero layouts where unscheduled cards stack below the primary card.
     @ViewBuilder
-    private func unscheduledCards(_ activities: [StravaActivity]) -> some View {
+    private func unscheduledCards(_ activities: [WorkoutActivity]) -> some View {
         ForEach(activities) { activity in
             UnscheduledActivityCard(
                 activity: activity,
@@ -367,14 +359,14 @@ struct HomeView: View {
     ///
     /// `unscheduled` defaults to `[]` so existing call sites that don't pass it compile unchanged.
     /// Session count in the header = planned sessions + unscheduled activities.
-    /// Duration in the header = planned minutes + unscheduled `movingTime` minutes.
+    /// Duration in the header = planned minutes + unscheduled `durationSeconds` minutes.
     ///
     /// Badge indices are assigned across the combined ordered list (planned first, then
     /// completed, then unscheduled), so each card gets a unique `SessionSequenceBadge`.
     @ViewBuilder
     private func multiSessionStack(
         sessions: [PlanSession],
-        unscheduled: [StravaActivity] = []
+        unscheduled: [WorkoutActivity] = []
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -389,8 +381,8 @@ struct HomeView: View {
                     .textCase(.uppercase)
                     .tracking(1)
                 Spacer()
-                // Total duration = planned minutes + unscheduled movingTime minutes.
-                let unscheduledMinutes = unscheduled.reduce(0) { $0 + Int((Double($1.movingTime) / 60.0).rounded()) }
+                // Total duration = planned minutes + unscheduled durationSeconds minutes.
+                let unscheduledMinutes = unscheduled.reduce(0) { $0 + Int((Double($1.durationSeconds) / 60.0).rounded()) }
                 Text("\(formatTotalDuration(sessions, extraMinutes: unscheduledMinutes)) total")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -483,29 +475,31 @@ struct HomeView: View {
 
     // MARK: - Data Loading
 
-    /// Fetches this week's Strava activities, runs `SessionMatcher` to classify every
+    /// Fetches this week's HealthKit activities, runs `SessionMatcher` to classify every
     /// session in the visible week, and recomputes per-sport totals. Safe to call
     /// repeatedly — it's a pure read + state mutation.
     ///
-    /// Failure modes:
-    /// - No current week → no-op (state unchanged).
-    /// - Empty/failed Strava fetch → all sessions resolve to `.planned` or `.missed`
-    ///   per `SessionMatcher`'s past/future cutoff.
-    // TODO(DRO-241): de-dup the cold-launch double-fetch. HomeView.task fires this once,
-    // then MainTabView's loadData() triggers Strava sync → onChange(isSyncing) fires this
-    // again. Acceptable trade-off today (second pass returns post-sync data) but worth a
-    // dedupe gate (e.g., in-flight request token).
     private func loadCompletionAndTotals() async {
-        guard let week = currentWeek else { return }
-        guard let weekStart = week.startDateAsDate else { return }
+        guard let week = currentWeek else {
+            let from = calendar.date(byAdding: .day, value: -14, to: Date()) ?? Date()
+            let to = calendar.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+            let recent = await repository.fetchActivities(from: from, to: to)
+            if currentWeek == nil { activities = Array(recent.reversed()) }
+            return
+        }
+        guard let anchor = week.startDateAsDate else { return }
+        let weekStart = Weekday.monday.date(relativeTo: anchor)
         let weekEnd = calendar.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
 
-        let fetched = await stravaService.fetchActivities(from: weekStart, to: weekEnd)
+        let version = planService.revision
+        let sync = repository.revision
+        let fetched = await repository.fetchActivities(from: weekStart, to: weekEnd)
+        guard version == planService.revision, sync == repository.revision else { return }
         activities = fetched
 
         // Build [(session, date)] tuples for the matcher — it needs each session's
         // calendar date, not just its weekday string, to group activities correctly.
-        let allSessions = week.sessionsByDay.values.flatMap { $0 }
+        let allSessions = week.planSessions
         let sessionsWithDates: [(session: PlanSession, date: Date)] = allSessions.compactMap { session in
             guard let weekday = Weekday(fullName: session.day) else { return nil }
             return (session, weekday.date(relativeTo: weekStart))
@@ -576,7 +570,7 @@ struct HomeView: View {
     private func glyphs(
         for day: Weekday,
         sessions: [PlanSession],
-        unscheduled: [StravaActivity] = []
+        unscheduled: [WorkoutActivity] = []
     ) -> [String] {
         if sessions.contains(where: { $0.sport.lowercased() == "race" }) {
             return ["flag.checkered"]
@@ -591,23 +585,33 @@ struct HomeView: View {
         return ["bed.double.fill"]
     }
 
+    private func plannedMinutes(_ sessions: [PlanSession]) -> Int {
+        let user = profileService.user
+        return sessions.reduce(0) { total, session in
+            total + workoutLibrary.resolvedDurationMinutes(
+                for: session, ftp: user?.ftp, vma: user?.vma,
+                css: user?.cssSecondsPer100m, maxHr: user?.maxHr
+            )
+        }
+    }
+
     /// Total duration for the day, formatted compactly. Returns `nil` for pure rest days
     /// (no planned sessions AND no unscheduled activities) so the pill shows only the
     /// day label + glyph with no duration label.
     ///
     /// DRO-305 (Phase 4): when `sessions` is empty but `unscheduled` is not, the duration
-    /// is derived from the sum of `unscheduled[].movingTime` in minutes — an otherwise-rest
+    /// is derived from the sum of `unscheduled[].durationSeconds` in minutes — an otherwise-rest
     /// day shows how long the athlete actually trained.
     private func durationLabel(
         for sessions: [PlanSession],
-        unscheduled: [StravaActivity] = []
+        unscheduled: [WorkoutActivity] = []
     ) -> String? {
         if !sessions.isEmpty {
-            let total = sessions.reduce(0) { $0 + $1.durationMinutes }
+            let total = plannedMinutes(sessions)
             return PlanSession.formatCompactDuration(minutes: total)
         }
         if !unscheduled.isEmpty {
-            let totalMinutes = unscheduled.reduce(0) { $0 + Int((Double($1.movingTime) / 60.0).rounded()) }
+            let totalMinutes = unscheduled.reduce(0) { $0 + Int((Double($1.durationSeconds) / 60.0).rounded()) }
             return PlanSession.formatCompactDuration(minutes: totalMinutes)
         }
         return nil
@@ -633,7 +637,7 @@ struct HomeView: View {
         for day: Weekday,
         today: Weekday,
         sessions: [PlanSession],
-        unscheduled: [StravaActivity] = []
+        unscheduled: [WorkoutActivity] = []
     ) -> PillState {
         // Rule 1: today is always .today.
         if day == today { return .today }
@@ -809,12 +813,7 @@ struct HomeView: View {
     /// DRO-305 (Phase 4): `extraMinutes` adds unscheduled activity duration to the
     /// planned sessions total so the header reflects the full day's training volume.
     private func formatTotalDuration(_ sessions: [PlanSession], extraMinutes: Int = 0) -> String {
-        let total = sessions.reduce(0) { $0 + $1.durationMinutes } + extraMinutes
-        let hours = total / 60
-        let minutes = total % 60
-        if hours > 0 && minutes > 0 { return "\(hours)h \(minutes) min" }
-        if hours > 0 { return "\(hours)h" }
-        return "\(minutes) min"
+        PlanSession.formatDuration(minutes: plannedMinutes(sessions) + extraMinutes)
     }
 
     /// Today's weekday derived from `Calendar.current`. `Weekday.from(date:)` does not
@@ -850,7 +849,7 @@ struct HomeView: View {
         authService: AuthService(),
         planService: PlanService(),
         profileService: ProfileService(),
-        stravaService: StravaService(),
+        repository: ActivityRepository(),
         homeReset: .constant(false)
     )
 }

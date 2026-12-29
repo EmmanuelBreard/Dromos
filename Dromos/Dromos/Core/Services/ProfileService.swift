@@ -122,109 +122,30 @@ final class ProfileService: ObservableObject {
         }
     }
 
-    /// Save complete onboarding data for a user.
-    /// - Parameters:
-    ///   - userId: The user's ID
-    ///   - data: Complete onboarding data from all screens
-    /// - Throws: Error if save fails
-    func saveOnboardingData(userId: UUID, data: CompleteOnboardingData) async throws {
-        isLoading = true
+    func saveHealthPreferences(userId: UUID, connected: Bool) async throws {
+        struct Preferences: Encodable {
+            let onboardingCompleted = true
+            let timezone = TimeZone.current.identifier
+            let healthkitConnectedAt: Date?
+        }
         errorMessage = nil
-
-        defer { isLoading = false }
-
         do {
-            // Create encodable update payload
-            // Note: We convert RaceObjective enum to its raw string value
-            // Availability arrays (swimDays, bikeDays, runDays) are encoded as JSONB arrays
-            // Duration fields are nullable INT values (30-420 minutes)
-            struct OnboardingUpdate: Encodable {
-                let raceObjective: String?
-                let raceDate: Date?
-                let timeObjectiveMinutes: Int?
-                let vma: Double?
-                let cssSecondsPer100m: Int?
-                let ftp: Int?
-                let experienceYears: Int?
-                let currentWeeklyHours: Double?
-                let swimDays: [String]?
-                let bikeDays: [String]?
-                let runDays: [String]?
-                let monDuration: Int?
-                let tueDuration: Int?
-                let wedDuration: Int?
-                let thuDuration: Int?
-                let friDuration: Int?
-                let satDuration: Int?
-                let sunDuration: Int?
-                let maxHr: Int?
-                let birthYear: Int?
-            }
-
-            let update = OnboardingUpdate(
-                raceObjective: data.raceObjective?.rawValue,
-                raceDate: data.raceDate,
-                timeObjectiveMinutes: data.timeObjectiveMinutes,
-                vma: data.vma,
-                cssSecondsPer100m: data.cssSecondsPer100m,
-                ftp: data.ftp,
-                experienceYears: data.experienceYears,
-                currentWeeklyHours: data.currentWeeklyHours,
-                swimDays: data.swimDays,
-                bikeDays: data.bikeDays,
-                runDays: data.runDays,
-                monDuration: data.monDuration,
-                tueDuration: data.tueDuration,
-                wedDuration: data.wedDuration,
-                thuDuration: data.thuDuration,
-                friDuration: data.friDuration,
-                satDuration: data.satDuration,
-                sunDuration: data.sunDuration,
-                maxHr: data.maxHr,
-                birthYear: data.birthYear
-            )
-
-            try await client
-                .from("users")
-                .update(update)
-                .eq("id", value: userId.uuidString)
-                .execute()
-
-            // Refresh cached profile
-            self.user = try await fetchProfile(userId: userId)
+            let preferences = Preferences(healthkitConnectedAt: connected ? Date() : nil)
+            user = try await client.from("users").update(preferences)
+                .eq("id", value: userId.uuidString).select().single().execute().value
         } catch {
-            errorMessage = "Failed to save onboarding data"
+            errorMessage = "Unable to save your preferences. Check your connection and try again."
             throw error
         }
     }
 
-    /// Mark onboarding as complete for a user.
-    /// - Parameter userId: The user's ID
-    /// - Throws: Error if update fails
-    func markOnboardingComplete(userId: UUID) async throws {
-        isLoading = true
-        errorMessage = nil
-
-        defer { isLoading = false }
-
+    func saveTimezone(userId: UUID) async {
         do {
-            struct OnboardingStatusUpdate: Encodable {
-                let onboardingCompleted: Bool
-            }
-
-            let update = OnboardingStatusUpdate(onboardingCompleted: true)
-
-            try await client
-                .from("users")
-                .update(update)
-                .eq("id", value: userId.uuidString)
-                .execute()
-
-            // Refresh cached profile
-            self.user = try await fetchProfile(userId: userId)
+            let zone = TimeZone.current.identifier
+            try await client.from("users").update(["timezone": zone]).eq("id", value: userId.uuidString).execute()
+            user?.timezone = zone
         } catch {
-            errorMessage = "Failed to mark onboarding complete"
-            throw error
+            errorMessage = "Unable to update your time zone."
         }
     }
 

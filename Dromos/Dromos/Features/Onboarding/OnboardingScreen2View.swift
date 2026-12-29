@@ -200,7 +200,7 @@ struct OnboardingScreen2View: View {
                 selectedHours = 6
                 selectedMinutes = 0
                 data.timeObjectiveMinutes = 360
-            case .none:
+            case .sprint, .ironman, .fiveK, .tenK, .halfMarathon, .marathon, .none:
                 break
             }
         }

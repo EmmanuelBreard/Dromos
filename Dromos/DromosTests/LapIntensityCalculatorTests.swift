@@ -23,7 +23,7 @@ import XCTest
 
 // MARK: - Test Fixture Helper
 
-/// Private helper to build minimal `StravaLap` instances for testing.
+/// Private helper to build minimal `WorkoutLap` instances for testing.
 /// Only the fields exercised by the test are filled; the rest use safe defaults.
 private func makeLap(
     speed: Double? = nil,
@@ -31,14 +31,13 @@ private func makeLap(
     hr: Double? = nil,
     distance: Double? = 1000,
     lapIndex: Int = 0
-) -> StravaLap {
-    StravaLap(
+) -> WorkoutLap {
+    WorkoutLap(
         id: UUID(), activityId: UUID(),
         lapIndex: lapIndex, elapsedTime: 60, movingTime: 60,
         distance: distance, averageSpeed: speed,
         averageCadence: nil, averageWatts: watts,
-        averageHeartrate: hr, maxHeartrate: nil,
-        startIndex: nil, endIndex: nil
+        averageHeartrate: hr, maxHeartrate: nil
     )
 }
 

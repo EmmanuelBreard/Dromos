@@ -1,5 +1,5 @@
 //
-//  StravaRouteMapView.swift
+//  WorkoutRouteMapView.swift
 //  Dromos
 //
 //  Created by Mamma Aiuto Gang on 22/02/2026.
@@ -9,12 +9,12 @@ import SwiftUI
 import MapKit
 import CoreLocation
 
-/// Non-interactive map view that renders a GPS route from a Strava encoded polyline.
+/// Non-interactive map view that renders a GPS route from a HealthKit encoded polyline.
 /// Uses SwiftUI MapKit (iOS 17+) with a MapPolyline overlay auto-fitted to the route bounds.
 /// Intended as a static visual snapshot inside expanded completed session cards.
-struct StravaRouteMapView: View {
+struct WorkoutRouteMapView: View {
 
-    /// Google-encoded polyline string from Strava's activity map.
+    /// Google-encoded polyline string from HealthKit's activity map.
     let encodedPolyline: String
 
     /// Corner radius matching the parent session card style.
