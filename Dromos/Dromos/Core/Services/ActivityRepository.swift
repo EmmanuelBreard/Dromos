@@ -10,7 +10,7 @@ final class ActivityRepository: ObservableObject {
     @Published private(set) var feedbackMessage: String?
     private let client = SupabaseClientProvider.client
 
-    private struct Upload: Encodable, Sendable {
+    private nonisolated struct Upload: Encodable, Sendable {
         let pWorkout: WorkoutActivity
         let pLaps: [WorkoutLap]
         let pDelete: Bool
@@ -22,7 +22,7 @@ final class ActivityRepository: ObservableObject {
     }
 
     func delete(userId: UUID, externalId: UUID) async throws {
-        struct Deletion: Encodable, Sendable {
+        nonisolated struct Deletion: Encodable, Sendable {
             let pWorkout: [String: String]
             let pLaps: [WorkoutLap] = []
             let pDelete = true
