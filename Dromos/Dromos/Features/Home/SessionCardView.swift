@@ -27,7 +27,7 @@ struct SessionCardView: View {
 
     /// Controls whether coach feedback text is fully expanded (default: collapsed to 2 lines).
     @State private var showFeedback = false
-    @State private var loadedLaps: (activityID: UUID, laps: [WorkoutLap])?
+    @State private var loadedSplits: (activityID: UUID, splits: WorkoutSplits)?
     @StateObject private var repository = ActivityRepository()
 
     /// Shared workout library service for segment operations
@@ -108,9 +108,9 @@ struct SessionCardView: View {
             }
             
             if case .completed(let activity) = completionStatus {
-                let laps = loadedLaps?.activityID == activity.id ? loadedLaps?.laps : nil
+                let splits = loadedSplits?.activityID == activity.id ? loadedSplits?.splits : nil
                 let display = CompletedWorkoutDisplay.resolve(
-                    structure: session.structure, template: template, lapCount: laps?.count
+                    structure: session.structure, template: template, lapCount: splits?.laps.count
                 )
 
                 Divider()
@@ -119,11 +119,12 @@ struct SessionCardView: View {
                 ActualMetricsView(activity: activity)
                     .task(id: activity.id) {
                         let result = await repository.fetchLaps(activityId: activity.id)
-                        if !Task.isCancelled { loadedLaps = (activity.id, result) }
+                        guard !Task.isCancelled else { return }
+                        loadedSplits = (activity.id, WorkoutSplits(laps: result, sport: session.sport))
                     }
 
-                if display == .splits, let laps {
-                    CompletedSegmentGraphView(laps: laps, sport: session.sport, vma: vma,
+                if display == .splits, let splits {
+                    CompletedSegmentGraphView(splits: splits, vma: vma,
                                               ftp: ftp, css: css, maxHr: maxHr)
                 }
 

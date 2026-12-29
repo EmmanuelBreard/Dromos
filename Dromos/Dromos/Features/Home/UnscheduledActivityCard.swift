@@ -8,13 +8,13 @@
 
 import SwiftUI
 
-/// Today tab — card for a completed HealthKit activity that has no matching `PlanSession`.
+/// Today and Calendar card for a completed HealthKit activity that has no matching `PlanSession`.
 ///
 /// Composes:
 /// - `UnscheduledTag` (or `SessionSequenceBadge` on multi-session days) at the top.
 /// - A title row: sport icon + `activity.displayName` + compact moving-time duration.
 /// - `ActualMetricsView` — sport-adaptive metric grid, hides nil cells.
-/// - Optional `CompletedSegmentGraphView` when ≥ 2 laps are available (fetched asynchronously).
+/// - Optional `CompletedSegmentGraphView` when ≥ 2 splits are available (fetched asynchronously).
 /// - Optional `WorkoutRouteMapView` with a distance/elevation overlay when `summaryPolyline != nil`.
 ///
 /// No `CoachFeedbackBlock`, no planned-workout disclosure, no `PlanSession` references.
@@ -29,24 +29,19 @@ struct UnscheduledActivityCard: View {
     /// position within a multi-activity day (mirrors `TodayCompletedCard` behavior).
     let sequenceContext: (index: Int, total: Int)?
 
-    /// HealthKit lap data for the activity, fetched asynchronously via `.task(id: activity.id)`.
-    /// Empty until the fetch resolves; empty on error — ActivityRepository swallows errors defensively.
-    @State private var laps: [WorkoutLap] = []
+    @State private var loadedSplits: (activityID: UUID, splits: WorkoutSplits)?
 
     /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
     @StateObject private var repository = ActivityRepository()
 
-    // MARK: - Derived
-
-    /// Whether to render the segment graph after `ActualMetricsView`.
-    /// Hidden when fewer than 2 laps — guards against single-lap / not-yet-fetched state.
-    private var shouldShowSegmentGraph: Bool {
-        laps.count >= 2
-    }
-
     // MARK: - Body
 
     var body: some View {
+        let splits = loadedSplits?.activityID == activity.id ? loadedSplits?.splits : nil
+        let display = CompletedWorkoutDisplay.resolve(
+            structure: nil, template: nil, lapCount: splits?.laps.count
+        )
+
         VStack(alignment: .leading, spacing: 16) {
             header
 
@@ -61,12 +56,9 @@ struct UnscheduledActivityCard: View {
 
             ActualMetricsView(activity: activity)
 
-            // Segment graph — rendered only when ≥ 2 laps are available.
-            // Laps arrive asynchronously; the graph is simply absent while the array is empty.
-            if shouldShowSegmentGraph {
+            if display == .splits, let splits {
                 CompletedSegmentGraphView(
-                    laps: laps,
-                    sport: activity.normalizedSport ?? "run",
+                    splits: splits,
                     vma: vma,
                     ftp: ftp,
                     css: css,
@@ -87,7 +79,9 @@ struct UnscheduledActivityCard: View {
         // Re-fires whenever the activity changes (e.g. day swipe updates the card).
         // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
         .task(id: activity.id) {
-            laps = await repository.fetchLaps(activityId: activity.id)
+            let result = await repository.fetchLaps(activityId: activity.id)
+            guard !Task.isCancelled else { return }
+            loadedSplits = (activity.id, WorkoutSplits(laps: result, sport: activity.normalizedSport))
         }
     }
 

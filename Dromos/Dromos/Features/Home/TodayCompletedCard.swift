@@ -31,7 +31,7 @@ struct TodayCompletedCard: View {
     @State private var showPlannedWorkout = false
 
     /// Only use a completed fetch for the current activity, including an empty result.
-    @State private var loadedLaps: (activityID: UUID, laps: [WorkoutLap])?
+    @State private var loadedSplits: (activityID: UUID, splits: WorkoutSplits)?
 
     /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
     @StateObject private var repository = ActivityRepository()
@@ -50,11 +50,11 @@ struct TodayCompletedCard: View {
     // MARK: - Body
 
     var body: some View {
-        let laps = loadedLaps?.activityID == activity.id ? loadedLaps?.laps : nil
+        let splits = loadedSplits?.activityID == activity.id ? loadedSplits?.splits : nil
         let display = CompletedWorkoutDisplay.resolve(
             structure: session.structure,
             template: template,
-            lapCount: laps?.count,
+            lapCount: splits?.laps.count,
             allowsSplits: session.sport.caseInsensitiveCompare("brick") != .orderedSame
         )
 
@@ -77,10 +77,9 @@ struct TodayCompletedCard: View {
 
             ActualMetricsView(activity: activity)
 
-            if display == .splits, let laps {
+            if display == .splits, let splits {
                 CompletedSegmentGraphView(
-                    laps: laps,
-                    sport: session.sport,
+                    splits: splits,
                     vma: vma,
                     ftp: ftp,
                     css: css,
@@ -109,7 +108,8 @@ struct TodayCompletedCard: View {
         // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
         .task(id: activity.id) {
             let result = await repository.fetchLaps(activityId: activity.id)
-            if !Task.isCancelled { loadedLaps = (activity.id, result) }
+            guard !Task.isCancelled else { return }
+            loadedSplits = (activity.id, WorkoutSplits(laps: result, sport: session.sport))
         }
     }
 

@@ -3,7 +3,7 @@
 //  Dromos
 //
 //  HealthKit-driven horizontal bar chart for completed-session cards (DRO-223 Phase 4).
-//  One bar per HealthKit lap; width encodes lap distance share; height encodes sport-normalized
+//  One bar per displayed split; width encodes lap distance share; height encodes sport-normalized
 //  intensity from `LapIntensityCalculator`. Drag-and-hold tooltip surfaces per-lap detail.
 //
 //  Intentional divergences from `WorkoutGraphView`:
@@ -20,14 +20,14 @@ import SwiftUI
 
 /// HealthKit-driven horizontal bar chart shown on completed-session cards.
 ///
-/// One bar per HealthKit lap; width by lap distance share; height by sport-normalized
+/// One bar per displayed split; width by lap distance share; height by sport-normalized
 /// intensity from `LapIntensityCalculator`. Drag-and-hold tooltip shows per-lap detail.
 struct CompletedSegmentGraphView: View {
 
     // MARK: Inputs
 
-    let laps: [WorkoutLap]
-    let sport: String
+    let splits: WorkoutSplits
+    private var sport: String { splits.sport ?? "run" }
     let vma: Double?
     let ftp: Int?
     let css: Int?
@@ -57,12 +57,7 @@ struct CompletedSegmentGraphView: View {
 
     @ViewBuilder
     var body: some View {
-        // Filter out laps with zero or nil distance — they produce zero-width bars
-        // and cannot be normalized meaningfully.
-        let validLaps = laps.filter { ($0.distance ?? 0) > 0 }
-
-        // Defensive early exit — parent should guard laps.count < 2 before rendering,
-        // but we protect here as well. Implicit empty branch renders nothing.
+        let validLaps = splits.laps
         if validLaps.count >= 2 {
 
         // Compute intensities exactly once for this render pass.
@@ -193,7 +188,7 @@ struct CompletedSegmentGraphView: View {
     /// Floating tooltip bubble showing per-lap detail.
     ///
     /// Layout (top to bottom):
-    /// - "LAP N" — uppercase caption, secondary color
+    /// - "KM N" or "LAP N" — uppercase caption, secondary color
     /// - Primary metric (sport-specific, large semibold tabular)
     /// - Duration · distance compact
     /// - Avg HR (omitted if nil)
@@ -202,10 +197,13 @@ struct CompletedSegmentGraphView: View {
         lapNumber: Int,
         intensity: Int?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let duration = splits.usesKilometers
+            ? PaceMath.formatTime(Double(lap.elapsedTime))
+            : ActivityFormatters.formatDuration(seconds: lap.elapsedTime)
+        return VStack(alignment: .leading, spacing: 3) {
 
             // Line 1: lap label
-            Text("LAP \(lapNumber)")
+            Text(splits.usesKilometers ? "KM \(lapNumber)" : "LAP \(lapNumber)")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -220,7 +218,7 @@ struct CompletedSegmentGraphView: View {
             }
 
             // Line 3: duration · distance
-            Text("\(ActivityFormatters.formatDuration(seconds: lap.elapsedTime)) · \(ActivityFormatters.formatDistanceCompact(meters: lap.distance ?? 0))")
+            Text("\(duration) · \(ActivityFormatters.formatDistanceCompact(meters: lap.distance ?? 0))")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -357,7 +355,7 @@ struct CompletedSegmentGraphView: View {
 
 /// 1. Run with VMA set — canonical VO2 5×3' workout.
 ///    Warm-up at 4:30/km, 5 reps at 3:30/km, recoveries at 5:30/km, cool-down at 5:00/km.
-///    Expected: alternating tall-red (VO2 reps) and short-green (recoveries) bars.
+///    Each kilometer blends the effort and recovery portions it contains.
 #Preview("Run — VMA set (VO2 5×3')") {
     // Speed in m/s: 4:30/km ≈ 3.70, 3:30/km ≈ 4.76, 5:30/km ≈ 3.03, 5:00/km ≈ 3.33
     let vma = 18.5 // km/h = 5.14 m/s
@@ -391,7 +389,7 @@ struct CompletedSegmentGraphView: View {
         )
     }
     return CompletedSegmentGraphView(
-        laps: laps, sport: "run",
+        splits: WorkoutSplits(laps: laps, sport: "run"),
         vma: vma, ftp: nil, css: nil, maxHr: nil
     )
     .padding()
@@ -421,7 +419,7 @@ struct CompletedSegmentGraphView: View {
                   averageHeartrate: 150, maxHeartrate: 162),
     ]
     return CompletedSegmentGraphView(
-        laps: laps, sport: "bike",
+        splits: WorkoutSplits(laps: laps, sport: "bike"),
         vma: nil, ftp: nil, css: nil, maxHr: 190
     )
     .padding()
@@ -463,7 +461,7 @@ struct CompletedSegmentGraphView: View {
         )
     }
     return CompletedSegmentGraphView(
-        laps: laps, sport: "swim",
+        splits: WorkoutSplits(laps: laps, sport: "swim"),
         vma: nil, ftp: nil, css: cssSeconds, maxHr: nil
     )
     .padding()
@@ -485,9 +483,9 @@ struct CompletedSegmentGraphView: View {
             id: UUID(),
             activityId: UUID(),
             lapIndex: i,
-            elapsedTime: 300,
-            movingTime: 295,
-            distance: 1200,
+            elapsedTime: 250,
+            movingTime: 250,
+            distance: 1000,
             averageSpeed: 4.0, // all identical → equal-value → all-nil from calculator
             averageCadence: nil,
             averageWatts: nil,
@@ -496,7 +494,7 @@ struct CompletedSegmentGraphView: View {
         )
     }
     return CompletedSegmentGraphView(
-        laps: laps, sport: "run",
+        splits: WorkoutSplits(laps: laps, sport: "run"),
         vma: nil, ftp: nil, css: nil, maxHr: nil
     )
     .padding()
