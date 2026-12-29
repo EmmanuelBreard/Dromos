@@ -14,7 +14,7 @@ final class CompletedWorkoutDisplayTests: XCTestCase {
 
     @MainActor
     func testTwoRecordedPartsWinWithOrWithoutLapsForEverySport() throws {
-        for source in ["workout_activities", "segment_events", "manual_laps"] {
+        for source in ["workout_activities", "segment_events", "marker_events", "manual_laps"] {
             let segments = [0, 1].map {
                 RecordedSegment(metrics: lap($0, meters: nil), source: source, startOffset: Double($0 * 90), label: nil)
             }

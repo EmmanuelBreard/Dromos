@@ -4,7 +4,7 @@ import Foundation
 /// may resume from a partially uploaded set of pages.
 @MainActor
 final class HealthKitSyncCheckpoint {
-    private static let schemaVersion = 1
+    private static let schemaVersion = 2
     private let defaults: UserDefaults
     private let key: String
     private let replay: Bool

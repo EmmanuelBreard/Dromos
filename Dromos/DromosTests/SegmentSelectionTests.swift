@@ -8,7 +8,8 @@ final class SegmentSelectionTests: XCTestCase {
     }
 
     private func select(
-        activities: [DateInterval] = [], events: [DateInterval] = [], distances: [Double?] = []
+        activities: [DateInterval] = [], events: [DateInterval] = [],
+        markers: [Double] = [], distances: [Double?] = []
     ) -> SegmentSelection {
         let eventsForLaps = distances.indices.map { index in
             let duration = 300 / Double(distances.count)
@@ -16,7 +17,8 @@ final class SegmentSelectionTests: XCTestCase {
         }
         let laps = build(eventsForLaps, distances).recorded
         return SegmentSelection.select(
-            workout: interval(0, 300), activities: activities, segmentEvents: events, laps: laps
+            workout: interval(0, 300), activities: activities, segmentEvents: events,
+            markerEvents: markers.map { interval($0, $0) }, laps: laps
         )
     }
 
@@ -40,6 +42,48 @@ final class SegmentSelectionTests: XCTestCase {
         let result = select(activities: parts)
         XCTAssertEqual(result.source, .workoutActivities)
         XCTAssertEqual(result.parts.map(\.interval), [interval(0, 180), interval(180, 300)])
+    }
+
+    func testDecemberWatchMarkersPartitionRunsAndStrength() {
+        let overlappingSplits = [interval(0, 300), interval(0, 480)]
+        let workouts: [(end: Double, markers: [Double], splits: [DateInterval])] = [
+            (2927.8, [917.88, 1393.202, 1513.508, 1972.125, 2092.548, 2559.959], overlappingSplits),
+            (2774.8, [1068.888, 1552.381, 1673.895, 2155.534], overlappingSplits),
+            (299.468, [16.906, 60.859, 121.175, 159.827, 221.549, 262.507], [])
+        ]
+        for (end, markers, splits) in workouts {
+            let result = SegmentSelection.select(
+                workout: interval(0, end), activities: [], segmentEvents: splits,
+                markerEvents: markers.reversed().map { interval($0, $0) }, laps: []
+            )
+            XCTAssertEqual(result.source, .markerEvents)
+            let boundaries = [0] + markers + [end]
+            XCTAssertEqual(result.parts.map(\.interval), zip(boundaries, boundaries.dropFirst()).map(interval))
+        }
+    }
+
+    func testDecember8TrailingMarkerFallsBackToSplits() {
+        let result = SegmentSelection.select(
+            workout: interval(0, 2442.722), activities: [], segmentEvents: [interval(0, 300), interval(0, 480)],
+            markerEvents: [interval(2440.119, 2440.119)], laps: []
+        )
+        XCTAssertEqual(result.source, .none)
+        XCTAssertTrue(result.parts.isEmpty)
+    }
+
+    func testMarkersMustBeMoreThanFiveSecondsFromLastKeptBoundaryAndEnd() {
+        let result = select(markers: [2, 5, 6, 6, 9, 11, 12, 295])
+        XCTAssertEqual(result.source, .markerEvents)
+        XCTAssertEqual(result.parts.map(\.interval), [interval(0, 6), interval(6, 12), interval(12, 300)])
+    }
+
+    func testRecordedSourcePriority() {
+        let parts = [interval(0, 100), interval(100, 300)]
+        let laps: [Double?] = [400, 200]
+        XCTAssertEqual(select(activities: parts, events: parts, markers: [80], distances: laps).source, .workoutActivities)
+        XCTAssertEqual(select(events: parts, markers: [80], distances: laps).source, .segmentEvents)
+        XCTAssertEqual(select(markers: [80], distances: laps).source, .markerEvents)
+        XCTAssertEqual(select(markers: [5, 295], distances: laps).source, .manualLaps)
     }
 
     func testManualTapsKeepUntappedCooldownAndIgnoreDuplicateMarkers() {

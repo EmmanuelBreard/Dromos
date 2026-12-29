@@ -91,10 +91,32 @@ final class HealthKitSyncTests: XCTestCase {
             XCTAssertNil(defaults.object(forKey: key + ".version"))
             return true
         }
-        XCTAssertEqual(defaults.integer(forKey: key + ".version"), 1)
+        XCTAssertEqual(defaults.integer(forKey: key + ".version"), 2)
         let incremental = HealthKitSyncCheckpoint(userId: userId, defaults: defaults)
         XCTAssertEqual(incremental.anchor, Data([2]))
         incremental.uploadedPage(anchor: Data([3]))
         XCTAssertEqual(defaults.data(forKey: key), Data([3]))
+    }
+
+    @MainActor
+    func testVersionOneReplaysAndAdvancesToVersionTwoOnSuccess() async throws {
+        let userId = UUID()
+        let suite = "HealthKitSyncTests.\(userId)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "health.anchor.\(userId)"
+        defaults.set(1, forKey: key + ".version")
+        defaults.set(Data([1]), forKey: key)
+
+        let replay = HealthKitSyncCheckpoint(userId: userId, defaults: defaults)
+        XCTAssertNil(replay.anchor)
+        _ = try await replay.run {
+            replay.uploadedPage(anchor: Data([2]))
+            XCTAssertNil(defaults.data(forKey: key))
+            XCTAssertEqual(defaults.integer(forKey: key + ".version"), 1)
+            return true
+        }
+        XCTAssertEqual(defaults.integer(forKey: key + ".version"), 2)
+        XCTAssertEqual(HealthKitSyncCheckpoint(userId: userId, defaults: defaults).anchor, Data([2]))
     }
 }

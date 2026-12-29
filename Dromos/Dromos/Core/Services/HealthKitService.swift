@@ -229,6 +229,7 @@ final class HealthKitService: ObservableObject {
         let events = workout.workoutEvents ?? []
         let laps = events.filter { $0.type == .lap }
         let segmentEvents = events.filter { $0.type == .segment }
+        let markerEvents = events.filter { $0.type == .marker }
         let markers = laps.isEmpty ? segmentEvents : laps
         let workoutInterval = DateInterval(start: workout.startDate, end: workout.endDate)
         let activities = workout.workoutActivities
@@ -237,7 +238,7 @@ final class HealthKitService: ObservableObject {
         )
 
         var samples: [HKQuantityTypeIdentifier: [HKQuantitySample]] = [:]
-        if !markers.isEmpty || activityIntervals.count >= 2 {
+        if !markers.isEmpty || !markerEvents.isEmpty || activityIntervals.count >= 2 {
             var metrics: Set<HKQuantityTypeIdentifier> = [distance, power, .heartRate, .cyclingCadence, .stepCount]
             if workout.workoutActivityType == .swimBikeRun {
                 metrics.formUnion([.distanceSwimming, .distanceCycling, .cyclingPower])
@@ -307,7 +308,8 @@ final class HealthKitService: ObservableObject {
         ) { metrics(for: $0, index: $1, sport: sport) }
         let selection = SegmentSelection.select(
             workout: workoutInterval, activities: activityIntervals,
-            segmentEvents: segmentEvents.map(\.dateInterval), laps: laps.isEmpty ? [] : recorded
+            segmentEvents: segmentEvents.map(\.dateInterval), markerEvents: markerEvents.map(\.dateInterval),
+            laps: laps.isEmpty ? [] : recorded
         )
         let segments = selection.parts.enumerated().map { index, part in
             var segmentSport = sport

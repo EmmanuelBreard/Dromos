@@ -5,6 +5,7 @@ nonisolated struct SegmentSelection {
     enum Source: String, Sendable {
         case workoutActivities = "workout_activities"
         case segmentEvents = "segment_events"
+        case markerEvents = "marker_events"
         case manualLaps = "manual_laps"
         case none
     }
@@ -70,7 +71,8 @@ nonisolated struct SegmentSelection {
     }
 
     static func select(
-        workout: DateInterval, activities: [DateInterval], segmentEvents: [DateInterval], laps: [Lap]
+        workout: DateInterval, activities: [DateInterval], segmentEvents: [DateInterval],
+        markerEvents: [DateInterval] = [], laps: [Lap]
     ) -> Self {
         // Never clip or split overlapping (including nested) segments to make them fit.
         func ordered(_ intervals: [DateInterval]) -> [DateInterval]? {
@@ -106,10 +108,27 @@ nonisolated struct SegmentSelection {
         if let events = ordered(segmentEvents) {
             return Self(source: .segmentEvents, parts: events.map { Part(interval: $0) })
         }
+        if let parts = markerParts(markerEvents, workout: workout) {
+            return Self(source: .markerEvents, parts: parts)
+        }
         if let manual = manualLaps(laps, workout: workout) {
             return Self(source: .manualLaps, parts: manual.map { Part(interval: $0.interval, lap: $0.metrics) })
         }
         return Self(source: .none, parts: [])
+    }
+
+    /// Apple Watch records manual segment taps as points, including occasional duplicate taps.
+    private static func markerParts(_ events: [DateInterval], workout: DateInterval) -> [Part]? {
+        var parts: [Part] = []
+        var cursor = workout.start
+        for marker in events.map(\.start).sorted() {
+            guard marker.timeIntervalSince(cursor) > 5, workout.end.timeIntervalSince(marker) > 5 else { continue }
+            parts.append(Part(interval: DateInterval(start: cursor, end: marker)))
+            cursor = marker
+        }
+        guard !parts.isEmpty else { return nil }
+        parts.append(Part(interval: DateInterval(start: cursor, end: workout.end)))
+        return parts
     }
 
     /// An actual finish event may be followed by empty markers.
