@@ -3,6 +3,14 @@ import { clockPace } from "./custom-session.ts";
 
 type Metrics = { vma?: unknown; ftp?: unknown; css_seconds_per100m?: unknown };
 
+// Bind quantities on one line while preserving paragraph breaks and pace suffixes like /100m.
+export function normalizeDisplayText(text: string): string {
+  return text
+    .replace(/(\d)[ \t\u00a0\u202f]+(?=\d{3}(?!\d))/g, "$1\u00a0")
+    .replace(/(\d)[ \t\u00a0\u202f]*×[ \t\u00a0\u202f]*(?=\d)/g, "$1\u00a0×\u00a0")
+    .replace(/(?<![/\d])(\d+)[ \t\u00a0\u202f]*(?=(?:km|min|m|s|bpm|W|rpm)\b|%)/g, "$1\u00a0");
+}
+
 function intensity(t: Target, profile: Metrics) {
   if (t.type === "pace_per_km") return t.value + "/km";
   if (t.type === "pace_per_100m") return t.value + "/100m";
@@ -62,7 +70,7 @@ export function formatPlannedWorkout(
   sport: string,
   profile: Metrics = {},
 ) {
-  return structure.segments.map((s) => describe(s, sport, profile)).join(" → ");
+  return normalizeDisplayText(structure.segments.map((s) => describe(s, sport, profile)).join(" → "));
 }
 
 export function summarizeStructure(structure: SessionStructure, sport: string, profile: Metrics = {}) {

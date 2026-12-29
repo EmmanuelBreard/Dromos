@@ -208,7 +208,11 @@ export function checkProgression(
     }
     if (week.phase === "Base" && load.hasX) flag("x_too_early", n);
     const total = volume * 60;
-    if (load.normal && total && (load.subT < total * 0.15 || load.subT > total * 0.30)) {
+    // A harder session or test can replace one sub-threshold day in Build and Peak.
+    const mixed = (week.phase === "Build" || week.phase === "Peak") &&
+      (load.intense > 0 || load.hasTest);
+    const subTFloor = mixed ? 0.10 : 0.15;
+    if (load.normal && total && (load.subT < total * subTFloor || load.subT > total * 0.30)) {
       flag("subT_share", n);
     }
     if (load.intense > total * (week.phase === "Peak" ? 0.12 : 0.10) || load.z3 > total * 0.32) {

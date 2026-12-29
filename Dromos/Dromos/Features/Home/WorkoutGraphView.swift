@@ -240,17 +240,7 @@ struct WorkoutGraphView: View {
     /// - Parameter minutes: The time value in minutes
     /// - Returns: Formatted string (e.g., "0'", "45'", "1h", "1h30")
     private func formatTimeLabel(_ minutes: Double) -> String {
-        if minutes == 0 { return "0'" }
-        if minutes < 60 { return "\(Int(minutes))'" }
-
-        let hours = Int(minutes / 60)
-        let remainingMinutes = Int(minutes.truncatingRemainder(dividingBy: 60))
-
-        if remainingMinutes == 0 {
-            return "\(hours)h"
-        } else {
-            return "\(hours)h\(remainingMinutes)"
-        }
+        PlanSession.formatCompactDuration(minutes: Int(minutes.rounded()))
     }
 
     /// Computes the tick positions for the time axis with overlap prevention.

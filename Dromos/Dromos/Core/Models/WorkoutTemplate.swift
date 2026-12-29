@@ -198,6 +198,15 @@ struct StepSummary: Identifiable {
     
     /// True for collapsed repeat block summaries
     let isRepeatBlock: Bool
+    /// Total time for all repetitions, including only the gaps between them.
+    let blockDuration: String?
+
+    init(text: String, intensityPct: Int?, isRepeatBlock: Bool, blockDuration: String? = nil) {
+        self.text = text
+        self.intensityPct = intensityPct
+        self.isRepeatBlock = isRepeatBlock
+        self.blockDuration = blockDuration
+    }
 }
 
 // MARK: - Workout Library JSON Structure

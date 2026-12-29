@@ -170,6 +170,10 @@ struct PlanSession: Codable, Identifiable {
 
     /// Formatted duration string (e.g., "60 min", "1h 30 min").
     var formattedDuration: String {
+        Self.formatDuration(minutes: durationMinutes)
+    }
+
+    static func formatDuration(minutes durationMinutes: Int) -> String {
         let hours = durationMinutes / 60
         let minutes = durationMinutes % 60
 
@@ -188,7 +192,7 @@ struct PlanSession: Codable, Identifiable {
         if minutes >= 60 {
             let h = minutes / 60
             let m = minutes % 60
-            return m == 0 ? "\(h)h" : "\(h)h\(m)"
+            return m == 0 ? "\(h)h" : "\(h)h\(String(format: "%02d", m))"
         }
         return "\(minutes)'"
     }

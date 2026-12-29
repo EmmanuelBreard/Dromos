@@ -1,6 +1,7 @@
 import {
   ASTRA_MODEL,
   ASTRA_REASONING_EFFORT,
+  ASTRA_REPAIR_REASONING_EFFORT,
   type completion,
   corsHeaders,
   localDate,
@@ -236,7 +237,9 @@ export function coachTurn({
       const start = Date.now();
       const response = await completion({
         model: name,
-        reasoning_effort: repair ? "medium" : kind ? ASTRA_REASONING_EFFORT : "none",
+        reasoning_effort: repair
+          ? ASTRA_REPAIR_REASONING_EFFORT
+          : kind ? ASTRA_REASONING_EFFORT : "none",
         max_completion_tokens: kind ? 32768 : 4096,
         stream: true,
         stream_options: { include_usage: true },

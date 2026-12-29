@@ -22,13 +22,13 @@ final class StructureRenderTests: XCTestCase {
     func test_displayString_ftpPct_resolvesToWatts() {
         let t: Target = .ftpPct(value: nil, min: 95, max: 100)
         let out = svc.displayString(for: t, sport: "bike", ftp: 275, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "261–275 W")
+        XCTAssertEqual(out, "261–275\u{00A0}W")
     }
 
     func test_displayString_ftpPct_singleValue() {
         let t: Target = .ftpPct(value: 80, min: nil, max: nil)
         let out = svc.displayString(for: t, sport: "bike", ftp: 250, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "200 W")
+        XCTAssertEqual(out, "200\u{00A0}W")
     }
 
     func test_displayString_ftpPct_fallsBackToRpeWhenFtpMissing() {
@@ -66,7 +66,7 @@ final class StructureRenderTests: XCTestCase {
     func test_displayString_hrZone_resolvesToBpmRange() {
         // maxHr 200, Z3 (78–85%) → lo=Int(200*0.78)=156, hi=Int(200*0.85)=170
         let out = svc.displayString(for: .hrZone(value: 3), sport: "bike", ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "Z3 HR (156–170 bpm)")
+        XCTAssertEqual(out, "Z3 HR (156–170\u{00A0}bpm)")
     }
 
     func test_displayString_hrZone_noMaxHrShowsZoneLabel() {
@@ -77,7 +77,7 @@ final class StructureRenderTests: XCTestCase {
     func test_displayString_powerWatts_passesThroughRange() {
         let t: Target = .powerWatts(value: nil, min: 175, max: 190)
         let out = svc.displayString(for: t, sport: "bike", ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "175–190 W")
+        XCTAssertEqual(out, "175–190\u{00A0}W")
     }
 
     func test_displayString_pacePerKm_appendsUnit() {
@@ -217,8 +217,8 @@ final class StructureRenderTests: XCTestCase {
                                          ftp: 250, vma: nil, css: nil, maxHr: nil)
         // 3 iterations × 2 children = 6 segments (no inter-iteration recovery since recovery is part of nested segments)
         XCTAssertEqual(flat.count, 6)
-        XCTAssertEqual(flat.filter { $0.label == "work" }.count, 3)
-        XCTAssertEqual(flat.filter { $0.label == "recovery" }.count, 3)
+        XCTAssertEqual(flat.filter { $0.label == "Threshold" }.count, 3)
+        XCTAssertEqual(flat.filter { $0.label == "Recovery" }.count, 3)
     }
 
     func test_flattenedSegments_addsRestBetweenRepeats() {
@@ -236,9 +236,9 @@ final class StructureRenderTests: XCTestCase {
                                          ftp: nil, vma: nil, css: nil, maxHr: nil)
         // 3 work + 2 inter-rep rest segments
         XCTAssertEqual(flat.count, 5)
-        XCTAssertEqual(flat.filter { $0.label == "work" }.count, 3)
-        XCTAssertEqual(flat.filter { $0.label == "rest" }.count, 2)
-        XCTAssertTrue(flat.filter { $0.label == "rest" }.allSatisfy { $0.isRecovery })
+        XCTAssertEqual(flat.filter { $0.label == "Threshold" }.count, 3)
+        XCTAssertEqual(flat.filter { $0.label == "Rest" }.count, 2)
+        XCTAssertTrue(flat.filter { $0.label == "Rest" }.allSatisfy { $0.isRecovery })
     }
 
     // MARK: - StepSummary text
@@ -252,7 +252,7 @@ final class StructureRenderTests: XCTestCase {
                                       ftp: 250, vma: nil, css: nil, maxHr: nil)
         XCTAssertEqual(steps.count, 1)
         // 65% of 250 = 162.5 → 163 W
-        XCTAssertTrue(steps[0].text.contains("163 W"), "got: \(steps[0].text)")
+        XCTAssertTrue(steps[0].text.contains("163\u{00A0}W"), "got: \(steps[0].text)")
     }
 
     func test_stepSummaries_repeatBlock_collapsesIntoOneLine() {
@@ -341,14 +341,14 @@ final class StructureRenderTests: XCTestCase {
         // Drill block: 8 × 50m = 400m total — must appear in the text
         let drillBlock = steps[1].text
         XCTAssertTrue(drillBlock.contains("8×"), "expected repeat prefix, got: \(drillBlock)")
-        XCTAssertTrue(drillBlock.contains("50m"), "expected per-rep distance, got: \(drillBlock)")
-        XCTAssertTrue(drillBlock.contains("400m"), "expected total block distance, got: \(drillBlock)")
+        XCTAssertTrue(drillBlock.contains("50\u{00A0}m"), "expected per-rep distance, got: \(drillBlock)")
+        XCTAssertTrue(drillBlock.contains("400\u{00A0}m"), "expected total block distance, got: \(drillBlock)")
 
         // Work block: 5 × 200m = 1000m total — must appear in the text
         let workBlock = steps[2].text
         XCTAssertTrue(workBlock.contains("5×"), "expected repeat prefix, got: \(workBlock)")
-        XCTAssertTrue(workBlock.contains("200m"), "expected per-rep distance, got: \(workBlock)")
-        XCTAssertTrue(workBlock.contains("1000m"), "expected total block distance, got: \(workBlock)")
+        XCTAssertTrue(workBlock.contains("200\u{00A0}m"), "expected per-rep distance, got: \(workBlock)")
+        XCTAssertTrue(workBlock.contains("1000\u{00A0}m"), "expected total block distance, got: \(workBlock)")
     }
 
     /// Swim repeat block with a recovery segment that has distanceMeters:
@@ -372,7 +372,7 @@ final class StructureRenderTests: XCTestCase {
         XCTAssertEqual(steps.count, 1)
         let text = steps[0].text
         // Block total: 4×100 + 3×50 = 400 + 150 = 550m
-        XCTAssertTrue(text.contains("550m"), "expected 550m total, got: \(text)")
+        XCTAssertTrue(text.contains("550\u{00A0}m"), "expected 550m total, got: \(text)")
     }
 
     /// Bike repeat block must NOT get a distance suffix (bike uses duration, not meters).
@@ -446,12 +446,12 @@ final class CustomStructureRenderTests: XCTestCase {
         XCTAssertNil(svc.template(for: run.templateId))
         XCTAssertTrue(svc.shouldShowWorkoutSteps(for: run))
         let flat = svc.flattenedSegments(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
-        XCTAssertEqual(flat.map(\.label), ["work", "recovery", "work", "recovery", "work"])
+        XCTAssertEqual(flat.map(\.label), ["Threshold", "Recovery", "Threshold", "Recovery", "Threshold"])
         for bar in flat {
             XCTAssertEqual(bar.durationMinutes, bar.isRecovery ? 2 : 7.6, accuracy: 0.001)
         }
         let steps = svc.stepSummaries(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
-        XCTAssertEqual(steps.map(\.text), ["3× (2 km work - 3:48/km + 2' recovery)"])
+        XCTAssertEqual(steps.map(\.text), ["3× Threshold (2\u{00A0}km - 3:48/km + 2' recovery)"])
         let parsed = WorkoutStepList.parseStep("2 km work - 3:48/km")
         XCTAssertEqual(parsed.name, "work")
         XCTAssertEqual(parsed.duration, "2 km")
@@ -467,8 +467,8 @@ final class CustomStructureRenderTests: XCTestCase {
         let flat = svc.flattenedSegments(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
         XCTAssertEqual(flat.first?.durationMinutes ?? 0, 120 / (18 * 0.85), accuracy: 0.001)
         let steps = svc.stepSummaries(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
-        XCTAssertEqual(steps.map(\.text), ["2 km work - 3:42–4:10/km"])
-        for distance in ["2 km", "1.5 km", "400m", "15'"] {
+        XCTAssertEqual(steps.map(\.text), ["2\u{00A0}km Sub-threshold - 3:42–4:10/km"])
+        for distance in ["2 km", "1.5 km", "1.5\u{00A0}km", "400\u{00A0}m", "400m", "15'"] {
             let parsed = WorkoutStepList.parseStep("\(distance) work - 3:45/km")
             XCTAssertEqual(parsed.duration, distance)
             XCTAssertEqual(parsed.name, "work")
@@ -487,7 +487,7 @@ final class CustomStructureRenderTests: XCTestCase {
         let flat = svc.flattenedSegments(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
         XCTAssertEqual(flat.map(\.durationMinutes), [10, 55, 20, 5])
         let steps = svc.stepSummaries(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
-        XCTAssertEqual(steps.map(\.text), ["10' warmup", "55' work - 5:05/km", "20' work - 3:48/km", "5' cooldown"])
+        XCTAssertEqual(steps.map(\.text), ["10' Warm-up", "55' Easy - 5:05/km", "20' Threshold - 3:48/km", "5' Cool-down"])
     }
 
     func testBikeThresholdAndDistanceFallback() {
@@ -502,7 +502,8 @@ final class CustomStructureRenderTests: XCTestCase {
         let flat = svc.flattenedSegments(for: bike, ftp: 250, vma: nil, css: nil, maxHr: nil)
         XCTAssertEqual(flat.map(\.durationMinutes), [10, 15, 5, 15])
         let steps = svc.stepSummaries(for: bike, ftp: 250, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(steps.last?.text, "2× (15' work - 245 W + 5' recovery)")
+        XCTAssertEqual(steps.last?.text, "2× Threshold (15' - 245\u{00A0}W + 5' recovery)")
+        XCTAssertEqual(steps.last?.blockDuration, "35'")
     }
 
     func testSwimPaceCSSAndFallback() {
@@ -515,7 +516,99 @@ final class CustomStructureRenderTests: XCTestCase {
         let flat = svc.flattenedSegments(for: swim, ftp: nil, vma: nil, css: 120, maxHr: nil)
         XCTAssertEqual(flat.map(\.durationMinutes), [2, 3, 5])
         let fallback = svc.flattenedSegments(for: swim, ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(fallback.map(\.durationMinutes), [1.5, 3, 3])
+        XCTAssertEqual(fallback.map(\.durationMinutes), [110.0 / 60, 3, 220.0 / 60])
+    }
+
+    func testCustomDistanceRepsMatchServerMinutesDespiteStaleEstimate() {
+        let cases: [(String, Int, Target, Int?, Double)] = [
+            ("run", 1500, .pacePerKm(value: "3:49"), nil, 1150.5),
+            ("run", 2000, .vmaPct(value: nil, min: 75, max: 85), nil, 1620),
+            ("swim", 200, .pacePerHundredM(value: "1:30"), 100, 660),
+            ("swim", 200, .cssPct(value: nil, min: 75, max: 85), 100, 870),
+            ("swim", 200, .cssPct(value: 90, min: nil, max: nil), nil, 780),
+            ("bike", 5000, .ftpPct(value: 80, min: nil, max: nil), nil, 1920)
+        ]
+        let svc = WorkoutLibraryService.shared
+        for (sport, meters, target, css, seconds) in cases {
+            let block = StructureSegment(
+                label: "repeat", repeats: 3, restSeconds: sport == "swim" ? 60 : nil,
+                recovery: sport == "swim" ? nil : StructureSegment(label: "recovery", durationMinutes: 1),
+                segments: [StructureSegment(label: "work", distanceMeters: meters, target: target)]
+            )
+            let plan = session("CUSTOM_TEST", sport, "Intervals", 99, [block])
+            let flat = svc.flattenedSegments(for: plan, ftp: 250, vma: 18, css: css, maxHr: nil)
+            let sum = flat.reduce(0) { $0 + $1.durationMinutes }
+            XCTAssertEqual(sum * 60, seconds, accuracy: 0.0001)
+            let minutes = svc.resolvedDurationMinutes(for: plan, ftp: 250, vma: 18, css: css, maxHr: nil)
+            XCTAssertEqual(minutes, Int(sum.rounded()))
+            XCTAssertEqual(minutes, Int((seconds / 60).rounded()))
+            let steps = svc.stepSummaries(for: plan, ftp: 250, vma: 18, css: css, maxHr: nil)
+            XCTAssertEqual(steps.first?.blockDuration, PlanSession.formatCompactDuration(minutes: minutes))
+        }
+    }
+
+    func testStoredMinutesForTemplatesAndEmptyCustomSessions() {
+        let work = StructureSegment(label: "work", durationMinutes: 10)
+        for plan in [session("RUN_Easy_01", "run", "Easy", 30, [work]),
+                     session("CUSTOM_EMPTY", "run", "Easy", 30, [])] {
+            XCTAssertEqual(WorkoutLibraryService.shared.resolvedDurationMinutes(
+                for: plan, ftp: nil, vma: nil, css: nil, maxHr: nil
+            ), 30)
+        }
+    }
+
+    func testLongRunFinishAndGraphLabels() {
+        let run = session("CUSTOM_RUN_T", "run", "Tempo", 60, [
+            StructureSegment(label: "work", durationMinutes: 55, target: .hrZone(value: 2)),
+            StructureSegment(label: "work", durationMinutes: 10, target: .pacePerKm(value: "4:05"))
+        ])
+        let svc = WorkoutLibraryService.shared
+        let flat = svc.flattenedSegments(for: run, ftp: nil, vma: 18, css: nil, maxHr: 200)
+        XCTAssertEqual(flat.map(\.label), ["Easy", "Sub-threshold"])
+        let steps = svc.stepSummaries(for: run, ftp: nil, vma: 18, css: nil, maxHr: 200)
+        XCTAssertEqual(steps.map(\.text), ["55' Easy - Z2 HR (130–156\u{00A0}bpm)", "10' Sub-threshold - 4:05/km"])
+        XCTAssertNil(steps.first?.blockDuration)
+    }
+
+    func testWorkLabelsBySportAndTarget() {
+        let svc = WorkoutLibraryService.shared
+        let cases: [(String, Target, String)] = [
+            ("run", .hrZone(value: 3), "Steady"),
+            ("run", .hrPctMax(value: 83, min: nil, max: nil), "Sub-threshold"),
+            ("run", .hrZone(value: 5), "VO2"),
+            ("run", .rpe(value: 7), "Threshold"),
+            ("run", .vmaPct(value: 93, min: nil, max: nil), "VO2"),
+            ("bike", .ftpPct(value: 74, min: nil, max: nil), "Endurance"),
+            ("bike", .powerWatts(value: 200, min: nil, max: nil), "Tempo"),
+            ("swim", .rpe(value: 9), "Fast"),
+            ("swim", .cssPct(value: 96, min: nil, max: nil), "Threshold")
+        ]
+        for (sport, target, expected) in cases {
+            let work = StructureSegment(label: "work", durationMinutes: 5, target: target)
+            XCTAssertEqual(svc.displayLabel(for: work, sport: sport, ftp: 250, vma: 18,
+                                            css: 100, maxHr: 200), expected)
+        }
+    }
+
+    func testRepeatTitleAndDurationIncludeOnlyInterRepGaps() {
+        let run = session("CUSTOM_RUN_I", "run", "Intervals", 42, [
+            StructureSegment(label: "repeat", repeats: 3,
+                             recovery: StructureSegment(label: "recovery", durationMinutes: 2),
+                             segments: [StructureSegment(label: "work", distanceMeters: 1500,
+                                                         target: .pacePerKm(value: "3:49"))]),
+            StructureSegment(label: "repeat", repeats: 3,
+                             recovery: StructureSegment(label: "recovery", durationMinutes: 1.5),
+                             segments: [StructureSegment(label: "work", durationMinutes: 9,
+                                                         target: .pacePerKm(value: "4:05"))]),
+            StructureSegment(label: "repeat", repeats: 2,
+                             recovery: StructureSegment(label: "recovery", durationMinutes: 5),
+                             segments: [StructureSegment(label: "work", durationMinutes: 30,
+                                                         target: .rpe(value: 4))])
+        ])
+        let steps = WorkoutLibraryService.shared.stepSummaries(for: run, ftp: nil, vma: 18, css: nil, maxHr: nil)
+        XCTAssertEqual(steps[0].text, "3× Threshold (1.5\u{00A0}km - 3:49/km + 2' recovery)")
+        XCTAssertEqual(steps[1].text, "3× Sub-threshold (9' - 4:05/km + 1:30 recovery)")
+        XCTAssertEqual(steps.compactMap(\.blockDuration), ["21'", "30'", "1h05"])
     }
 
     func testDenseWorkoutFitsCard() {

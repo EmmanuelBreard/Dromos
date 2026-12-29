@@ -3,7 +3,8 @@ import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.9
 export const LUNA_MODEL = "gpt-6-luna";
 export const MODEL = LUNA_MODEL;
 export const ASTRA_MODEL = "gpt-6.3-astra";
-export const ASTRA_REASONING_EFFORT = "high";
+export const ASTRA_REASONING_EFFORT = "medium";
+export const ASTRA_REPAIR_REASONING_EFFORT = "low";
 export const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":

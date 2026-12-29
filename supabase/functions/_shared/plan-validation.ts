@@ -8,7 +8,7 @@ import {
   expandCustom,
   validateSessionStructure,
 } from "./custom-session.ts";
-import { summarizeStructure } from "./structure-summary.ts";
+import { normalizeDisplayText, summarizeStructure } from "./structure-summary.ts";
 import { checkProgression, type ProgressionMetrics, type QualityWeek } from "./progression.ts";
 import {
   addDays,
@@ -480,7 +480,11 @@ export function preparePlan(
               if (++races > 1) throw new Error("Expected one race");
             }
           }
-          return { ...s, ...resolveSession(lib, s, opts.availability, !!grid) };
+          return {
+            ...s,
+            notes: grid && s.notes ? normalizeDisplayText(s.notes) : s.notes,
+            ...resolveSession(lib, s, opts.availability, !!grid),
+          };
         })
       ),
     };
@@ -635,7 +639,7 @@ function label(
     const structure = s.structure ?? (template && materialize(template));
     if (structure) detail = summarizeStructure(structure, s.sport, profile);
   }
-  return `${date} · ${s.sport} ${s.type} · ${s.duration_minutes} min${detail ? " · " + detail : ""}`;
+  return `${date} · ${s.sport} ${s.type} · ${s.duration_minutes}\u00a0min${detail ? " · " + detail : ""}`;
 }
 
 export function validateProposal(
@@ -713,7 +717,11 @@ export function validateProposal(
         const fields = "custom" in op
           ? { op: op.op, week_number, day, is_brick, notes, ...expandCustom(op.custom) }
           : op;
-        const add = { ...fields, ...resolveSession(lib, fields, opts.availability) };
+        const add = {
+          ...fields,
+          notes: notes && normalizeDisplayText(notes),
+          ...resolveSession(lib, fields, opts.availability),
+        };
         changes.push({ before: null, after: place(destination(week_number, day), add, index) });
         return add;
       }
@@ -732,7 +740,7 @@ export function validateProposal(
         const update = {
           op: op.op,
           session_id: op.session_id,
-          notes: op.notes,
+          notes: op.notes && normalizeDisplayText(op.notes),
           type: fields.type,
           template_id: fields.template_id,
           ...resolveSession(lib, fields, opts.availability),

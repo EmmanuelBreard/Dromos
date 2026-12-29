@@ -78,27 +78,29 @@ struct WorkoutStepList: View {
     /// multiplier + optional label extraction is deterministic.
     private func repeatRow(for step: StepSummary) -> some View {
         let split = splitMultiplier(step.text)
-        return HStack(alignment: .firstTextBaseline, spacing: 0) {
-            // Two-line composition: multiplier + label on top, with the rest of the
-            // collapsed parenthetical wrapping below at .secondary weight.
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if let multiplier = split.multiplier {
-                        Text(multiplier)
-                            .font(.body.weight(.bold))
-                            .foregroundColor(.accentColor)
-                            .monospacedDigit()
-                    }
-                    Text(split.title)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if let multiplier = split.multiplier {
+                    Text(multiplier)
+                        .font(.body.weight(.bold))
+                        .foregroundColor(.accentColor)
+                        .monospacedDigit()
+                }
+                Text(split.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundColor(.primary)
+                Spacer(minLength: 8)
+                if let dur = step.blockDuration {
+                    Text(dur)
                         .font(.body.weight(.semibold))
+                        .monospacedDigit()
                         .foregroundColor(.primary)
                 }
-                Text(split.body)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
+            Text(split.body)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.leading, 12)
         .padding(.vertical, 6)
@@ -131,11 +133,12 @@ struct WorkoutStepList: View {
             return (text, nil)
         }()
 
-        // A space-separated distance unit belongs to the measure, including fractional km.
+        // Split only at ASCII spaces so a non-breaking unit stays inside the first
+        // token. Legacy steps can still put a separate unit after the number.
         let trimmed = head.trimmingCharacters(in: .whitespaces)
         let tokens = trimmed.split(separator: " ", maxSplits: 2)
         if tokens.count >= 2 {
-            let unit = tokens[1] == "km" || tokens[1] == "m"
+            let unit = ["km", "m", "min", "s"].contains(tokens[1])
             let count = unit ? 2 : 1
             let duration = tokens.prefix(count).joined(separator: " ")
             let name = tokens.dropFirst(count).joined(separator: " ")
@@ -168,7 +171,8 @@ struct WorkoutStepList: View {
             .trimmingCharacters(in: .whitespaces)
         let title = rawLabel.isEmpty ? "Main set" : rawLabel.capitalizedFirstLetter
 
-        let body = String(text[parenStart.upperBound..<parenEnd.lowerBound])
+        // Preserve the total distance suffix on swim blocks.
+        let body = (String(text[parenStart.upperBound..<parenEnd.lowerBound]) + text[parenEnd.upperBound...])
             .trimmingCharacters(in: .whitespaces)
         return (multiplier, title, body)
     }

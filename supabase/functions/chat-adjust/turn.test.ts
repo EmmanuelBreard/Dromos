@@ -512,7 +512,7 @@ Deno.test("Luna escalation merges intake, streams Astra, saves a single replacem
     const [luna, astra] = calls;
     assert.equal(luna.response_format, lunaResponseFormat);
     assert.equal(astra.model, "gpt-6.3-astra");
-    assert.equal(astra.reasoning_effort, "high");
+    assert.equal(astra.reasoning_effort, "medium");
     assert.equal(astra.response_format, astraCreatePlanFormat);
     assert(luna.stream && astra.stream);
     assert.match(astra.messages[0].content, /You are Astra/);
@@ -1024,7 +1024,7 @@ Deno.test("Emmanuel's Dec 27 recorded 3×2 km guides a comparable custom prescri
     supportsStatus: true,
     context: { ...directPlan.context, metrics: { run: { quality_28d: quality } } },
   });
-  assert.deepEqual(calls.map((c) => c.reasoning_effort), ["high", "medium"]);
+  assert.deepEqual(calls.map((c) => c.reasoning_effort), ["medium", "low"]);
   assert(
     calls.every((c) => c.model === "gpt-6.3-astra" && c.response_format === astraCreatePlanFormat),
   );
@@ -1041,7 +1041,7 @@ Deno.test("Emmanuel's Dec 27 recorded 3×2 km guides a comparable custom prescri
   assert.equal(output.match(/event: status/g)?.length, 1);
   assert.equal(saved.p_reply, prepared.reply);
   assert(!output.includes("Hidden repair"));
-  assert.match(cards[0].changes[1].after, /3×2 km @ 3:48\/km \(rec 2'\)/);
+  assert.match(cards[0].changes[1].after, /3\u00a0×\u00a02\u00a0km @ 3:48\/km \(rec 2'\)/);
   assert.equal(saved.p_proposal?.payload.weeks?.[1].sessions[0].duration_minutes, 52);
   assert(!warnings.some((w) => w.includes("quality_regression")));
 });
@@ -1093,7 +1093,7 @@ Deno.test("custom edits repair only the offending operation without streaming an
     change(10),
     change(52),
   ], { context: active });
-  assert.deepEqual(calls.map((c) => c.reasoning_effort), ["none", "high", "medium"]);
+  assert.deepEqual(calls.map((c) => c.reasoning_effort), ["none", "medium", "low"]);
   assert.equal(calls[2].response_format, astraModifyFormat);
   assert.match(calls[2].messages.at(-1)!.content, /operations\[0\]: Duration mismatch/);
   assert.equal(saved.p_reply, change(52).reply);

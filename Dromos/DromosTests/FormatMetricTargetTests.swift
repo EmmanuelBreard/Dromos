@@ -22,7 +22,7 @@ final class FormatMetricTargetTests: XCTestCase {
         // HR 88% max, maxHR 200 → 200 * 0.88 = 176 bpm
         let t: Target = .hrPctMax(value: 88, min: nil, max: nil)
         let out = svc.displayString(for: t, sport: "run", ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "HR 88% max (176 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "HR 88% max (176\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrPctMax_single_withoutMaxHr_showsPercentOnly() {
@@ -35,7 +35,7 @@ final class FormatMetricTargetTests: XCTestCase {
         // HR 65–78% max, maxHR 200 → 130–156 bpm
         let t: Target = .hrPctMax(value: nil, min: 65, max: 78)
         let out = svc.displayString(for: t, sport: "bike", ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "HR 65–78% max (130–156 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "HR 65–78% max (130–156\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrPctMax_range_withoutMaxHr_showsRangePercentOnly() {
@@ -50,35 +50,35 @@ final class FormatMetricTargetTests: XCTestCase {
         // Z1: 50–65% of maxHR 200 → lo=Int(200*0.50)=100, hi=Int(200*0.65)=130
         let out = svc.displayString(for: .hrZone(value: 1), sport: "run",
                                     ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "Z1 HR (100–130 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "Z1 HR (100–130\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrZone_z2_withMaxHr_showsZoneNameAndBpmBand() {
         // Z2: 65–78% of maxHR 200 → lo=Int(200*0.65)=130, hi=Int(200*0.78)=156
         let out = svc.displayString(for: .hrZone(value: 2), sport: "run",
                                     ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "Z2 HR (130–156 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "Z2 HR (130–156\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrZone_z3_withMaxHr_showsZoneNameAndBpmBand() {
         // Z3: 78–85% of maxHR 200 → lo=Int(200*0.78)=156, hi=Int(200*0.85)=170
         let out = svc.displayString(for: .hrZone(value: 3), sport: "bike",
                                     ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "Z3 HR (156–170 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "Z3 HR (156–170\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrZone_z4_withMaxHr() {
         // Z4: 85–92% of maxHR 200 → lo=Int(200*0.85)=170, hi=Int(200*0.92)=184
         let out = svc.displayString(for: .hrZone(value: 4), sport: "bike",
                                     ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "Z4 HR (170–184 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "Z4 HR (170–184\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrZone_z5_withMaxHr() {
         // Z5: 92–100% of maxHR 200 → lo=Int(200*0.92)=184, hi=Int(200*1.00)=200
         let out = svc.displayString(for: .hrZone(value: 5), sport: "run",
                                     ftp: nil, vma: nil, css: nil, maxHr: 200)
-        XCTAssertEqual(out, "Z5 HR (184–200 bpm)", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "Z5 HR (184–200\u{00A0}bpm)", "got: \(out ?? "nil")")
     }
 
     func test_hrZone_withoutMaxHr_showsFallbackLabel() {
@@ -90,23 +90,23 @@ final class FormatMetricTargetTests: XCTestCase {
     // MARK: - power_watts
 
     func test_powerWatts_single_roundsTripToWatts() {
-        // Literal watts → "240 W"
+        // Literal watts → "240\u{00A0}W"
         let t: Target = .powerWatts(value: 240, min: nil, max: nil)
         let out = svc.displayString(for: t, sport: "bike", ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "240 W", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "240\u{00A0}W", "got: \(out ?? "nil")")
     }
 
     func test_powerWatts_range_formatsRangeWithDash() {
         let t: Target = .powerWatts(value: nil, min: 240, max: 260)
         let out = svc.displayString(for: t, sport: "bike", ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "240–260 W", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "240–260\u{00A0}W", "got: \(out ?? "nil")")
     }
 
     func test_powerWatts_fractionalValues_roundsToInt() {
         // 239.6 → 240, 259.4 → 259
         let t: Target = .powerWatts(value: nil, min: 239.6, max: 259.4)
         let out = svc.displayString(for: t, sport: "bike", ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "240–259 W", "got: \(out ?? "nil")")
+        XCTAssertEqual(out, "240–259\u{00A0}W", "got: \(out ?? "nil")")
     }
 
     // MARK: - pace_per_km
@@ -142,13 +142,13 @@ final class FormatMetricTargetTests: XCTestCase {
     func test_regression_ftpPct_single_unchanged() {
         let t: Target = .ftpPct(value: 80, min: nil, max: nil)
         let out = svc.displayString(for: t, sport: "bike", ftp: 250, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "200 W")
+        XCTAssertEqual(out, "200\u{00A0}W")
     }
 
     func test_regression_ftpPct_range_unchanged() {
         let t: Target = .ftpPct(value: nil, min: 95, max: 100)
         let out = svc.displayString(for: t, sport: "bike", ftp: 275, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(out, "261–275 W")
+        XCTAssertEqual(out, "261–275\u{00A0}W")
     }
 
     func test_regression_vmaPct_single_unchanged() {

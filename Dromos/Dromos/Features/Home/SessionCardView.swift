@@ -49,6 +49,9 @@ struct SessionCardView: View {
     }
 
     var body: some View {
+        let minutes = workoutLibrary.resolvedDurationMinutes(
+            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+        )
         VStack(alignment: .leading, spacing: 12) {
             // Row 1: Sport icon + name + duration + type badge
             HStack(spacing: 12) {
@@ -66,11 +69,11 @@ struct SessionCardView: View {
 
                     // Duration (+ swim distance when available)
                     if session.sport.lowercased() == "swim", let distance = swimDistance, distance > 0 {
-                        Text("\(session.formattedDuration) · \(PlanSession.formatDistance(distance))")
+                        Text("\(PlanSession.formatDuration(minutes: minutes)) · \(PlanSession.formatDistance(distance))")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     } else {
-                        Text(session.formattedDuration)
+                        Text(PlanSession.formatDuration(minutes: minutes))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
@@ -151,12 +154,12 @@ struct SessionCardView: View {
                     && workoutLibrary.shouldShowWorkoutSteps(for: session)
                 if hasSteps || session.notes?.isEmpty == false {
                     plannedWorkoutButton
-                    if showPlannedWorkout { plannedWorkoutContent }
+                    if showPlannedWorkout { plannedWorkoutContent(minutes: minutes) }
                 }
 
             } else {
                 // PLANNED / MISSED LAYOUT: workout detail is always visible (no disclosure).
-                plannedWorkoutContent
+                plannedWorkoutContent(minutes: minutes)
             }
         }
         .padding(16)
@@ -207,7 +210,7 @@ struct SessionCardView: View {
 
     /// Full planned content shared by completed, planned and missed sessions.
     @ViewBuilder
-    private var plannedWorkoutContent: some View {
+    private func plannedWorkoutContent(minutes: Int) -> some View {
         if let notes = session.notes, !notes.isEmpty {
             coachingNotes(notes)
         }
@@ -223,7 +226,11 @@ struct SessionCardView: View {
                     ftp: ftp, vma: vma, css: css, maxHr: maxHr
                 )
                 if !steps.isEmpty {
-                    WorkoutStepsView(steps: steps)
+                    if session.templateId.hasPrefix("CUSTOM_") {
+                        WorkoutStepList(steps: steps)
+                    } else {
+                        WorkoutStepsView(steps: steps)
+                    }
                 }
 
                 let segments = workoutLibrary.flattenedSegments(
@@ -231,7 +238,8 @@ struct SessionCardView: View {
                     ftp: ftp, vma: vma, css: css, maxHr: maxHr
                 )
                 if !segments.isEmpty {
-                    let totalDuration = segments.reduce(0) { $0 + $1.durationMinutes }
+                    let totalDuration = session.templateId.hasPrefix("CUSTOM_")
+                        ? Double(minutes) : segments.reduce(0) { $0 + $1.durationMinutes }
                     WorkoutGraphView(
                         segments: segments,
                         totalDurationMinutes: totalDuration,

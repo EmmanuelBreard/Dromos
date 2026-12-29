@@ -38,11 +38,14 @@ struct TodayMissedCard: View {
     }
 
     var body: some View {
+        let minutes = workoutLibrary.resolvedDurationMinutes(
+            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+        )
         VStack(alignment: .leading, spacing: 12) {
             header
             HStack(spacing: 8) {
                 Image(systemName: session.sportIcon)
-                Text("\(session.displayName) - \(PlanSession.formatCompactDuration(minutes: session.durationMinutes))")
+                Text("\(session.displayName) - \(PlanSession.formatCompactDuration(minutes: minutes))")
             }
             .font(.title2)
             .fontWeight(.bold)

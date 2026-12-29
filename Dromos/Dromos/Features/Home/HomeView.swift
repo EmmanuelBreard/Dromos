@@ -585,6 +585,16 @@ struct HomeView: View {
         return ["bed.double.fill"]
     }
 
+    private func plannedMinutes(_ sessions: [PlanSession]) -> Int {
+        let user = profileService.user
+        return sessions.reduce(0) { total, session in
+            total + workoutLibrary.resolvedDurationMinutes(
+                for: session, ftp: user?.ftp, vma: user?.vma,
+                css: user?.cssSecondsPer100m, maxHr: user?.maxHr
+            )
+        }
+    }
+
     /// Total duration for the day, formatted compactly. Returns `nil` for pure rest days
     /// (no planned sessions AND no unscheduled activities) so the pill shows only the
     /// day label + glyph with no duration label.
@@ -597,7 +607,7 @@ struct HomeView: View {
         unscheduled: [WorkoutActivity] = []
     ) -> String? {
         if !sessions.isEmpty {
-            let total = sessions.reduce(0) { $0 + $1.durationMinutes }
+            let total = plannedMinutes(sessions)
             return PlanSession.formatCompactDuration(minutes: total)
         }
         if !unscheduled.isEmpty {
@@ -803,12 +813,7 @@ struct HomeView: View {
     /// DRO-305 (Phase 4): `extraMinutes` adds unscheduled activity duration to the
     /// planned sessions total so the header reflects the full day's training volume.
     private func formatTotalDuration(_ sessions: [PlanSession], extraMinutes: Int = 0) -> String {
-        let total = sessions.reduce(0) { $0 + $1.durationMinutes } + extraMinutes
-        let hours = total / 60
-        let minutes = total % 60
-        if hours > 0 && minutes > 0 { return "\(hours)h \(minutes) min" }
-        if hours > 0 { return "\(hours)h" }
-        return "\(minutes) min"
+        PlanSession.formatDuration(minutes: plannedMinutes(sessions) + extraMinutes)
     }
 
     /// Today's weekday derived from `Calendar.current`. `Weekday.from(date:)` does not

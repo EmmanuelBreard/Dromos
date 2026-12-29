@@ -30,7 +30,7 @@ import {
   summarizeTemplate,
 } from "../planner-context.ts";
 import { workoutHistory } from "../workouts.ts";
-import { formatPlannedWorkout } from "../structure-summary.ts";
+import { formatPlannedWorkout, normalizeDisplayText } from "../structure-summary.ts";
 import type { ProgressionMetrics, QualityWeek } from "../progression.ts";
 import { expandCustom, segmentSeconds } from "../custom-session.ts";
 import library from "../../../../ai/context/workout-library.json" with { type: "json" };
@@ -915,7 +915,7 @@ Deno.test("custom run repeats produce stable IDs, exact recovery count and reada
     }],
   }]);
   assert.equal(segmentSeconds(s.structure.segments[0], "run", athlete), 1608);
-  assert.match(plan.changes[0].after!, /3×2 km @ 3:48\/km \(rec 2'\)/);
+  assert.match(plan.changes[0].after!, /3\u00a0×\u00a02\u00a0km @ 3:48\/km \(rec 2'\)/);
   assert.match(
     customFixture([{ ...intervals, n: "Keep it smooth" }]).changes[0].after!,
     /Keep it smooth$/,
@@ -952,6 +952,30 @@ Deno.test("all compact targets expand to typed canonical values, including range
   ]);
 });
 
+Deno.test("quantities stay together in notes across create, add and update", () => {
+  const notes = "3 × 1 500 m ou 3×1,5 km, 2 min à 170 bpm";
+  const expected = "3\u00a0×\u00a01\u00a0500\u00a0m ou 3\u00a0×\u00a01,5\u00a0km, 2\u00a0min à 170\u00a0bpm";
+  assert.equal(normalizeDisplayText(notes), expected);
+  assert.equal(normalizeDisplayText(expected), expected);
+  assert.equal(
+    normalizeDisplayText("90 s, 245 W, 95 %, 80 rpm\n2 minutes à 1:40/100m"),
+    "90\u00a0s, 245\u00a0W, 95\u00a0%, 80\u00a0rpm\n2 minutes à 1:40/100m",
+  );
+  const custom = { ...intervals, m: 31 };
+  const created = expanded({ ...custom, n: notes });
+  assert.equal(created.notes, expected);
+  assert.equal(created.duration_minutes, 27);
+  const changes = validateProposal(modify([
+    { op: "add", week_number: 1, day: "Tuesday", is_brick: false, custom, notes },
+    { op: "update", session_id: move.session_id, custom, notes },
+  ]), current, today, lib);
+  for (const op of changes.payload.operations!) {
+    assert(op.op === "add" || op.op === "update");
+    assert.equal(op.notes, expected);
+    assert.equal(op.duration_minutes, 27);
+  }
+});
+
 Deno.test("canonical feedback renders distance, percentage ranges, watts and passive swim rest", () => {
   const run = expanded({
     ...intervals,
@@ -964,16 +988,16 @@ Deno.test("canonical feedback renders distance, percentage ranges, watts and pas
   });
   assert.equal(
     formatPlannedWorkout(run.structure, "run", athlete),
-    "warmup 10' @ 4:46–5:08/km → 3×2 km @ 3:48/km (rec 2') → cooldown 10' @ Z1",
+    "warmup 10' @ 4:46–5:08/km → 3\u00a0×\u00a02\u00a0km @ 3:48/km (rec 2') → cooldown 10' @ Z1",
   );
   const bike = expanded({ s: "bike", k: "T", m: 35, a: [{ r: 2, x: 900, u: "s", q: "f98", g: 300 }] });
   assert.equal(bike.duration_minutes, 35);
-  assert.equal(formatPlannedWorkout(bike.structure, "bike", athlete), "2×15' @ 245 W (rec 5')");
+  assert.equal(formatPlannedWorkout(bike.structure, "bike", athlete), "2\u00a0×\u00a015' @ 245\u00a0W (rec 5')");
   const swim = expanded({ s: "swim", k: "I", m: 8, a: [{ r: 4, x: 100, u: "m", q: "c100", g: 20 }] });
   assert.equal(swim.duration_minutes, 8);
   assert.equal(swim.structure.segments[0].rest_seconds, 20);
   assert.equal(swim.structure.segments[0].recovery, undefined);
-  assert.equal(formatPlannedWorkout(swim.structure, "swim", athlete), "4×100 m @ 1:40/100m (rest 20s)");
+  assert.equal(formatPlannedWorkout(swim.structure, "swim", athlete), "4\u00a0×\u00a0100\u00a0m @ 1:40/100m (rest 20\u00a0s)");
 });
 
 Deno.test("distance durations resolve pace, percentage midpoints and sport fallbacks", () => {
@@ -993,6 +1017,24 @@ Deno.test("distance durations resolve pace, percentage midpoints and sport fallb
     const result = expanded({ s, m, k: "E", a: [{ l: "a", x, u: "m", q }] }, profile);
     assert.equal(result.duration_minutes, m);
     assert.equal(segmentSeconds(result.structure.segments[0], s, profile), expected);
+  }
+});
+
+Deno.test("distance repeats round only after work and inter-rep gaps are summed", () => {
+  for (
+    const [s, x, q, profile, total] of [
+      ["run", 1500, "p229", athlete, 1150.5],
+      ["run", 2000, "v75-85", athlete, 1620],
+      ["swim", 200, "s90", athlete, 660],
+      ["swim", 200, "c75-85", athlete, 870],
+      ["swim", 200, "c90", {}, 780],
+      ["bike", 5000, "f80", athlete, 1920],
+    ] as const
+  ) {
+    const m = Math.round(total / 60);
+    const result = expanded({ s, m: m + 3, k: "I", a: [{ r: 3, x, u: "m", q, g: 60 }] }, profile);
+    assert.equal(segmentSeconds(result.structure.segments[0], s, profile), total);
+    assert.equal(result.duration_minutes, m);
   }
 });
 
@@ -1278,6 +1320,31 @@ Deno.test("subT_share counts only work across all runs, including repeats and ea
   );
 });
 
+Deno.test("only mixed Build and Peak weeks allow 10–15% sub-threshold work", () => {
+  for (const phase of ["Base", "Build", "Peak"]) {
+    const share = (minutes: number, other: PlannedRun) =>
+      warningsFor([trainingWeek(1, [qualityRun("v82", minutes), other], phase)]).subT_share;
+    const easy = qualityRun("v70", 8, "Friday");
+    assert.deepEqual(share(14, easy), [1]);
+    for (const other of [qualityRun("v95", 8, "Friday"), qualityRun("p222", 8, "Friday"),
+      { ...easy, notes: "Test" }]) {
+      assert.deepEqual(share(9, other), [1]);
+      assert.deepEqual(share(10, other), phase === "Base" ? [1] : undefined);
+      assert.deepEqual(share(31, other), [1]);
+    }
+  }
+});
+
+Deno.test("Peak specificity counts distance reps at a VMA range midpoint near goal pace", () => {
+  function missing(q: string, meters: number) {
+    const run = expanded({ ...intervals, m: 27, a: [{ ...distanceReps, x: meters, q }] });
+    return warningsFor([trainingWeek(11, [run], "Peak")]).specificity_missing;
+  }
+  assert.equal(missing("v87-90", 2000), undefined);
+  assert.deepEqual(missing("v87-90", 1950), [11]);
+  assert.deepEqual(missing("v80-84", 2000), [11]);
+});
+
 Deno.test("x_too_early recognizes Base VO2 targets and exempts individual strides through 30 s", () => {
   for (const q of ["v93", "h90", "z5", "e9", "p224"]) {
     const reps = qualityRun(q, 2);
@@ -1417,7 +1484,7 @@ Deno.test("Emmanuel's Norwegian Singles + 10K Hybrid plan passes all progression
   });
   const planWeeks = result.payload.weeks!;
   assert.equal(planWeeks.length, 12);
-  assert.equal(planWeeks[5].sessions[2].notes, "Test 5 km");
+  assert.equal(planWeeks[5].sessions[2].notes, "Test 5\u00a0km");
   assert.deepEqual(checkProgression(planWeeks.slice(0, 4), recentRun, emmanuel, "10K", assert.fail), []);
   assert.deepEqual(checkProgression(planWeeks, recentRun, emmanuel, "10K", assert.fail), []);
 });
