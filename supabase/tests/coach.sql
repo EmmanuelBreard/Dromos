@@ -25,6 +25,16 @@ BEGIN
   ASSERT NOT has_function_privilege('anon','public.apply_plan_proposal(uuid,uuid,text)','execute');
   ASSERT has_function_privilege('service_role','public.apply_plan_proposal(uuid,uuid,text)','execute');
   ASSERT NOT has_function_privilege('authenticated','public.apply_plan_proposal(uuid,uuid,text)','execute');
+  ASSERT NOT has_function_privilege('authenticated','public.save_coach_turn(uuid,text,text,jsonb,jsonb)','execute');
+  ASSERT NOT has_function_privilege('anon','public.save_coach_turn(uuid,text,text,jsonb,jsonb)','execute');
+  ASSERT has_function_privilege('service_role','public.save_coach_turn(uuid,text,text,jsonb,jsonb)','execute');
+  PERFORM public.save_coach_turn(uid,'goal','saved',
+    '{"preferred_hard_days":["Tuesday"],"time_objective_minutes":37,"tue_duration":60}',null);
+  ASSERT (SELECT preferred_hard_days = '["Tuesday"]'::jsonb AND time_objective_minutes = 37
+    FROM public.users WHERE id = uid);
+  PERFORM public.save_coach_turn(uid,'flexible','saved','{"preferred_hard_days":[]}',null);
+  ASSERT (SELECT preferred_hard_days = '[]'::jsonb AND time_objective_minutes = 37 AND tue_duration = 60
+    FROM public.users WHERE id = uid);
   ASSERT public.consume_ai_usage(uid,'coach',2,1) = 'ok';
   ASSERT public.consume_ai_usage(uid,'coach',2,1) = 'burst';
   ASSERT public.consume_ai_usage(uid,'feedback',1,1) = 'ok';
@@ -153,5 +163,46 @@ BEGIN
   DELETE FROM auth.users WHERE id = uid;
   ASSERT NOT EXISTS (SELECT FROM public.activities WHERE user_id=uid);
   ASSERT NOT EXISTS (SELECT FROM public.plan_proposals WHERE user_id=uid);
+END $$;
+-- Apply and undo a partial first week over a finished plan. Use local dates
+-- so the fixture works on any day, including an empty first Sunday.
+DO $$
+DECLARE
+  uid uuid := gen_random_uuid();
+  old_id uuid;
+  old_version timestamptz;
+  pid uuid;
+  d date;
+  next_monday date;
+  payload jsonb;
+BEGIN
+  INSERT INTO auth.users(id,email) VALUES (uid,'partial@example.test');
+  d := public.coach_today(uid);
+  INSERT INTO public.training_plans(user_id,status,total_weeks,start_date,race_date)
+    VALUES (uid,'active',1,d-28,d-22) RETURNING id,updated_at INTO old_id,old_version;
+  INSERT INTO public.plan_weeks(plan_id,week_number,phase,start_date) VALUES (old_id,1,'Taper',d-28);
+  FOR offset_days IN 0..1 LOOP
+    d := public.coach_today(uid) + offset_days;
+    next_monday := public.session_date(d,'Monday') + 7;
+    payload := jsonb_build_object('kind','create_plan','summary','10K','changes','[]'::jsonb,
+      'base_plan_updated_at',old_version,'payload',jsonb_build_object(
+        'plan',jsonb_build_object('start_date',d,'total_weeks',2,'race_objective','10K','race_date',next_monday+6),
+        'weeks',jsonb_build_array(
+          jsonb_build_object('week_number',1,'phase','Base','start_date',d,'is_recovery',false,
+            'sessions',CASE WHEN offset_days = 0 THEN jsonb_build_array(jsonb_build_object(
+              'day',to_char(d,'FMDay'),'sport','run','type','Easy','template_id','RUN_Easy_01','duration_minutes',30))
+              ELSE '[]'::jsonb END),
+          jsonb_build_object('week_number',2,'phase','Taper','start_date',next_monday,'is_recovery',false,
+            'sessions','[{"day":"Sunday","sport":"race","type":"Race","template_id":"RACE_10K","duration_minutes":45}]'::jsonb))));
+    pid := (public.save_coach_turn(uid,'plan','ready','{}',payload)->>'proposal_id')::uuid;
+    PERFORM public.apply_plan_proposal(uid,pid);
+    ASSERT EXISTS (SELECT FROM public.plan_weeks w JOIN public.training_plans p ON p.id=w.plan_id
+      WHERE p.user_id=uid AND w.week_number=1 AND w.start_date=d AND p.start_date=d);
+    ASSERT EXISTS (SELECT FROM public.plan_weeks w JOIN public.training_plans p ON p.id=w.plan_id
+      JOIN public.plan_sessions s ON s.week_id=w.id WHERE p.user_id=uid AND w.week_number=2
+      AND w.start_date=next_monday AND public.session_date(w.start_date,s.day)=p.race_date);
+    PERFORM public.apply_plan_proposal(uid,pid,'undo');
+    ASSERT EXISTS (SELECT FROM public.plan_weeks WHERE plan_id=old_id);
+  END LOOP;
 END $$;
 ROLLBACK;

@@ -6120,6 +6120,54 @@
           "cue": "Run 10km — first km settle at 4:20-4:25, build to 4:10/km. Negative split if possible."
         }
       ]
+    },
+    {
+      "template_id": "RACE_5K",
+      "duration_minutes": 25,
+      "segments": [
+        {
+          "label": "work",
+          "distance_meters": 5000,
+          "rpe": 9,
+          "cue": "5K race — controlled fast start, hold effort through 3-4km, kick final km"
+        }
+      ]
+    },
+    {
+      "template_id": "RACE_10K",
+      "duration_minutes": 45,
+      "segments": [
+        {
+          "label": "work",
+          "distance_meters": 10000,
+          "rpe": 9,
+          "cue": "10K race — even splits through 7km, commit and push the final 3km"
+        }
+      ]
+    },
+    {
+      "template_id": "RACE_HALF_MARATHON",
+      "duration_minutes": 100,
+      "segments": [
+        {
+          "label": "work",
+          "distance_meters": 21098,
+          "rpe": 8,
+          "cue": "Half marathon — settle into rhythm early, fuel regularly, build final 5km"
+        }
+      ]
+    },
+    {
+      "template_id": "RACE_MARATHON",
+      "duration_minutes": 210,
+      "segments": [
+        {
+          "label": "work",
+          "distance_meters": 42195,
+          "rpe": 8,
+          "cue": "Marathon — patient first half, fuel every 30 min, stay smooth after 30km"
+        }
+      ]
     }
   ],
   "strength": [

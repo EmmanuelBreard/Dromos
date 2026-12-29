@@ -111,10 +111,23 @@ struct ChatView: View {
                     // Typing indicator — shown while the edge function is processing
                     // (isLoading = true, no chunks yet). Replaced by the streaming
                     // bubble as soon as the first token arrives.
-                    if chatService.isLoading
-                        && (chatService.streamingMessage == nil || chatService.streamingMessage!.isEmpty) {
-                        TypingIndicator()
-                            .id("typing-indicator")
+                    if chatService.isLoading && (chatService.streamingMessage?.isEmpty ?? true) {
+                        Group {
+                            if let status = chatService.statusMessage {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(status).font(.subheadline)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .background(Color(.systemGray6), in: Capsule())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal)
+                            } else {
+                                TypingIndicator()
+                            }
+                        }
+                        .id("typing-indicator")
                     }
 
                     // Streaming bubble — fills in word-by-word as tokens arrive.
@@ -138,6 +151,11 @@ struct ChatView: View {
                 }
             }
             // Auto-scroll live during streaming so new tokens stay visible.
+            .onChange(of: chatService.statusMessage) { _, status in
+                if status != nil {
+                    scrollProxy.scrollTo("typing-indicator", anchor: .bottom)
+                }
+            }
             .onChange(of: chatService.streamingMessage) { _, _ in
                 withAnimation {
                     scrollProxy.scrollTo("streaming-bubble", anchor: .bottom)

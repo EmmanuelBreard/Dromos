@@ -11,6 +11,17 @@ final class ChatService: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var streamingMessage: String?
+    @Published private(set) var statusMessage: String? = nil
+
+    private struct StreamRequest: Encodable {
+        let message: String?
+        let intake: Bool?
+        let supportsStatus = true
+    }
+
+    private struct StreamStatus: Decodable {
+        let phase: String
+    }
 
     private struct StreamChunk: Decodable {
         let choices: [Choice]
@@ -47,7 +58,11 @@ final class ChatService: ObservableObject {
         guard !isLoading, resolving == nil else { return }
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false; streamingMessage = nil }
+        defer {
+            isLoading = false
+            streamingMessage = nil
+            statusMessage = nil
+        }
 
         guard let session = try? await client.auth.session,
               let url = URL(string: "\(Configuration.supabaseURL)/functions/v1/chat-adjust") else {
@@ -63,11 +78,11 @@ final class ChatService: ObservableObject {
             request.setValue(Configuration.supabaseAnonKey, forHTTPHeaderField: "apikey")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            if intake {
-                request.httpBody = try JSONEncoder().encode(["intake": true])
-            } else {
-                request.httpBody = try JSONEncoder().encode(["message": text])
-            }
+            request.setValue("2", forHTTPHeaderField: "X-Dromos-Stream-Version")
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            let body = StreamRequest(message: intake ? nil : text, intake: intake ? true : nil)
+            request.httpBody = try encoder.encode(body)
             let (bytes, response) = try await URLSession.shared.bytes(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode
             if status == 429 {
@@ -83,22 +98,36 @@ final class ChatService: ObservableObject {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             var card: PlanProposal?
-            var proposalEvent = false
+            var event = ""
             var finished = false
             streamingMessage = ""
             for try await line in bytes.lines {
-                if line == "event: proposal" { proposalEvent = true; continue }
+                if line.hasPrefix("event: ") {
+                    event = String(line.dropFirst(7))
+                    continue
+                }
                 guard line.hasPrefix("data: ") else { continue }
                 let payload = line.dropFirst(6)
                 if payload == "[DONE]" { finished = true; break }
                 let data = Data(payload.utf8)
-                if proposalEvent {
+                switch event {
+                case "proposal":
                     card = try decoder.decode(PlanProposal.self, from: data)
-                    proposalEvent = false
-                } else {
+                case "status":
+                    let status = try decoder.decode(StreamStatus.self, from: data)
+                    if status.phase == "preparing_plan" && (streamingMessage?.isEmpty ?? true) {
+                        statusMessage = "Preparing your plan..."
+                    }
+                case "":
                     let chunk = try decoder.decode(StreamChunk.self, from: data)
-                    streamingMessage?.append(chunk.choices.first?.delta.content ?? "")
+                    if let content = chunk.choices.first?.delta.content, !content.isEmpty {
+                        statusMessage = nil
+                        streamingMessage?.append(content)
+                    }
+                default:
+                    break
                 }
+                event = ""
             }
             guard finished, let final = streamingMessage, !final.isEmpty else { throw URLError(.cannotParseResponse) }
             if var card {

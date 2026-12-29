@@ -1,18 +1,49 @@
-import { type completion, corsHeaders, json, MODEL } from "../_shared/coach-api.ts";
 import {
-  coachResponseFormat,
+  ASTRA_MODEL,
+  ASTRA_REASONING_EFFORT,
+  type completion,
+  corsHeaders,
+  localDate,
+  LUNA_MODEL,
+} from "../_shared/coach-api.ts";
+import {
+  astraCreatePlanFormat,
+  astraModifyFormat,
+  expandCompactPlan,
+  isFrenchText,
   isPlanFinished,
+  isShortConfirmation,
   type Library,
+  lunaResponseFormat,
+  normalizedText,
   type PlanContext,
   profileUpdates,
   proposalFallbackNotice,
   replyPromisesProposal,
   requiredProposalKind,
+  sessionDate,
   validateProposal,
 } from "../_shared/plan-validation.ts";
-import prompt from "./prompts/coach-chat-v0-prompt.ts";
-import { coachStream, tokenCounts } from "./stream.ts";
+import {
+  buildCalendarGrid,
+  classifyTemplate,
+  days,
+  expectedRaceTemplateId,
+  filterTemplates,
+  planStartDate,
+  type Profile,
+  sportAvailability,
+  summarizeTemplate,
+  templateLegend,
+} from "../_shared/planner-context.ts";
+import { paceAnchors } from "../_shared/workouts.ts";
+import core from "./prompts/coach-core-v1-prompt.ts";
+import conversation from "./prompts/coach-conversation-v1-prompt.ts";
+import builder from "./prompts/coach-plan-builder-v1-prompt.ts";
+import { type CoachOutput, coachStream, readModelStream } from "./stream.ts";
 
+type History = Array<{ role: string; content: string }>;
+type Kind = "create_plan" | "modify_sessions";
 type Proposal = ReturnType<typeof validateProposal>;
 type SaveArgs = {
   p_user_id: string;
@@ -34,12 +65,14 @@ interface CoachTurnInput {
   userId: string;
   intake: boolean;
   message: string;
-  orderedHistory: Array<{ role: string; content: string }>;
+  orderedHistory: History;
+  supportsStatus?: boolean;
   context: {
     today: string;
     profile: Record<string, unknown>;
     plan: (PlanContext & { race_objective: string | null; total_weeks: number }) | null;
     baseline_90_days: unknown[];
+    metrics?: Record<string, unknown>;
     [key: string]: unknown;
   };
   lib: Library;
@@ -47,7 +80,100 @@ interface CoachTurnInput {
   logger?: Pick<Console, "log" | "warn" | "error">;
 }
 
-export async function coachTurn({
+// Older conversations may predate the preference column. Only interpret an
+// unambiguous answer to a hard-day question here. Luna extracts free-form facts.
+function historicalPreference(history: History) {
+  const names = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+  for (let i = history.length - 1; i > 0; i--) {
+    const question = history[i - 1], answer = history[i];
+    if (
+      answer.role !== "user" || question.role !== "assistant" ||
+      !/\b(hard|quality|intens\w*|difficiles?|qualite|dures?)\b/.test(normalizedText(question.content))
+    ) continue;
+    const text = normalizedText(answer.content).replace(/[.!]/g, "").trim();
+    if (
+      /^(flexible|any day|no preference|peu importe|pas de preference|n'importe quel jour)$/.test(text)
+    ) return [];
+    const result = text.split(/(?:,\s*| and | et )/).map((word) =>
+      days.find((d, index) => d.toLowerCase() === word || names[index] === word)
+    );
+    if (result.every((d) => d !== undefined)) return [...new Set(result)];
+  }
+}
+
+function missingEssentials(
+  profile: Profile,
+  baseline: unknown[],
+  history: History,
+  today: string,
+  french: boolean,
+) {
+  const missing = [];
+  if (!expectedRaceTemplateId(String(profile.race_objective))) {
+    missing.push(french ? "ton objectif" : "your event");
+  }
+  if (typeof profile.race_date !== "string" || profile.race_date.slice(0, 10) < today) {
+    missing.push(french ? "la date de la course" : "the race date");
+  }
+  if (!sportAvailability(profile).sports.length) {
+    missing.push(
+      french
+        ? "tes jours par sport et le temps disponible par jour"
+        : "days per sport and daily time limits",
+    );
+  }
+  const preferred = profile.preferred_hard_days;
+  if (
+    (!Array.isArray(preferred) || !preferred.every((d) => days.includes(d))) &&
+    !historicalPreference(history)
+  ) {
+    missing.push(
+      french
+        ? "tes jours préférés pour les séances intenses (ou si tu es flexible)"
+        : "preferred hard-session days (or whether you're flexible)",
+    );
+  }
+  if (!baseline.length && profile.current_weekly_hours == null) {
+    missing.push(french ? "ton volume actuel en heures par semaine" : "current weekly training hours");
+  }
+  return missing;
+}
+
+export function isPlanningReady(
+  profile: Profile,
+  baseline: unknown[],
+  history: History,
+  today = localDate(String(profile.timezone ?? "Europe/Paris")),
+) {
+  return !missingEssentials(profile, baseline, history, today, false).length;
+}
+
+function editGrid(plan: PlanContext, today: string) {
+  // Retain original week numbers, including for legacy midweek plans.
+  const raceDate = plan.race_date?.slice(0, 10);
+  const weeks = plan.plan_weeks.map(({ week_number, start_date }) => ({
+    week_number,
+    start_date,
+    allowed_days: days.flatMap((day, i) => {
+      const date = sessionDate(start_date, day);
+      return date >= today && date >= (plan.start_date ?? today) && (!raceDate || date <= raceDate)
+        ? [i]
+        : [];
+    }),
+  })).filter((w) => w.allowed_days.length).sort((a, b) => a.week_number - b.week_number);
+  const raceDay = raceDate ? (new Date(raceDate).getUTCDay() + 6) % 7 : undefined;
+  return {
+    weeks,
+    race_date: raceDate,
+    race_day_index: raceDay,
+    race_week_number: raceDay === undefined
+      ? undefined
+      : weeks.find((w) => sessionDate(w.start_date, days[raceDay]) === raceDate)?.week_number,
+    expected_race_template_id: expectedRaceTemplateId(plan.race_objective ?? ""),
+  };
+}
+
+export function coachTurn({
   db,
   completion,
   signal,
@@ -58,13 +184,21 @@ export async function coachTurn({
   context,
   lib,
   protectedSessions,
+  supportsStatus = false,
   logger = console,
 }: CoachTurnInput) {
-  const { today, plan: current } = context;
-  const planFinished = isPlanFinished(current, today);
-  const hasLivePlan = current?.status === "active" && !planFinished;
-  const requiredKind = requiredProposalKind({ intake, hasLivePlan, message, history: orderedHistory });
-  const plan = planFinished && current
+  const { today, plan: current, baseline_90_days: baseline } = context;
+  const finished = isPlanFinished(current, today);
+  const active = current?.status === "active" && !finished ? current : null;
+  const requiredKind = requiredProposalKind({
+    intake,
+    hasLivePlan: !!active,
+    message,
+    history: orderedHistory,
+  });
+  const direct = !intake && !active && requiredKind === "create_plan" && isShortConfirmation(message) &&
+    isPlanningReady(context.profile, baseline, orderedHistory, today);
+  const plan = finished && current
     ? {
       status: "completed",
       start_date: current.start_date,
@@ -73,113 +207,170 @@ export async function coachTurn({
       total_weeks: current.total_weeks,
     }
     : current;
-  const messages = [
-    { role: "system", content: prompt },
-    { role: "user", content: JSON.stringify({ ...context, plan }) },
-    ...orderedHistory,
-  ];
-  if (requiredKind) {
-    messages.push({
-      role: "system",
-      content:
-        `Use all details already provided in this conversation. Return the complete ${requiredKind} in proposal now. Never return proposal: null.`,
-    });
-  }
-  messages.push({ role: "user", content: intake ? "Open the first-plan intake." : message });
 
-  const upstream = await completion({
-    max_completion_tokens: 32768,
-    stream: true,
-    stream_options: { include_usage: true },
-    response_format: coachResponseFormat(requiredKind ?? undefined),
-    messages,
-  }, signal);
-  if (!upstream.ok || !upstream.body) {
-    logger.error("Coach unavailable", MODEL, upstream.status);
-    return json({ error: "Coach unavailable. Please try again." }, 502);
-  }
-
-  function logUsage(counts: Record<string, number>) {
-    logger.log(
-      JSON.stringify({ event: "chat-adjust-tokens", model: MODEL, user_id: userId, ...counts }),
-    );
-  }
-
-  async function recoverProposal(reply: string) {
-    const kind = hasLivePlan ? "modify_sessions" : "create_plan";
-    let response: Response;
-    try {
-      response = await completion({
-        max_completion_tokens: 32768,
-        stream: false,
-        response_format: coachResponseFormat(kind),
-        messages: [
-          ...messages,
-          { role: "assistant", content: reply },
-          {
-            role: "system",
-            content:
-              `Return the complete ${kind} in proposal now, matching the conversation and reply. For create_plan include the stated objective, date and availability in profile_updates.`,
-          },
-        ],
-      }, signal);
-    } catch {
-      throw new Error("Proposal recovery failed");
+  async function run(output: CoachOutput) {
+    const deadline = new AbortController();
+    const timeout = setTimeout(() => deadline.abort(), 115000);
+    const modelSignal = AbortSignal.any([output.signal, deadline.signal]);
+    let updates: Profile = {};
+    let proposal: Proposal | null = null;
+    let reply = "";
+    function emit(delta: string) {
+      reply += delta;
+      output.text(delta);
     }
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`Proposal recovery HTTP ${response.status}`);
-    }
-    const result = await response.json();
-    if (result?.usage) logUsage(tokenCounts(result.usage));
-    const choice = result?.choices?.[0];
-    if (choice?.finish_reason && choice.finish_reason !== "stop") {
-      throw new Error("Incomplete recovery response");
-    }
-    const content = choice?.message?.content;
-    if (typeof content !== "string") throw new Error("Invalid recovery response");
-    const recovered = JSON.parse(content);
-    if (recovered?.proposal == null) throw new Error("Missing proposal");
-    return recovered;
-  }
 
-  async function persist(raw: string, sent: string) {
-    let reply = sent, proposal: Proposal | null = null;
-    let updates: Record<string, unknown> = {};
-    try {
-      const turn = JSON.parse(raw);
-      if (typeof turn.reply !== "string" || !turn.reply.trim() || !turn.reply.startsWith(sent)) {
-        throw new Error("Invalid reply");
+    async function model(kind: Kind | null, data: Profile) {
+      try {
+        return await streamModel(kind, data);
+      } catch (error) {
+        // Transport and stream errors may contain private upstream text.
+        if (error instanceof Error && error.name === "Error") throw new Error("Coach unavailable");
+        throw error;
       }
-      reply = turn.reply;
-      if (!hasLivePlan && !intake) updates = profileUpdates(turn.profile_updates, today);
+    }
 
-      // The reply is already visible. Recover only the missing card and intake answers.
-      let candidate = turn.proposal;
-      if (candidate === null && !intake && (requiredKind !== null || replyPromisesProposal(reply))) {
-        const recovered = await recoverProposal(reply);
-        candidate = recovered.proposal;
-        if (!hasLivePlan) {
-          updates = { ...updates, ...profileUpdates(recovered.profile_updates, today) };
+    async function streamModel(kind: Kind | null, data: Profile) {
+      const name = kind ? ASTRA_MODEL : LUNA_MODEL;
+      const start = Date.now();
+      const response = await completion({
+        model: name,
+        reasoning_effort: kind ? ASTRA_REASONING_EFFORT : "none",
+        max_completion_tokens: kind ? 32768 : 4096,
+        stream: true,
+        stream_options: { include_usage: true },
+        response_format: !kind
+          ? lunaResponseFormat
+          : kind === "create_plan"
+          ? astraCreatePlanFormat
+          : astraModifyFormat,
+        messages: [
+          { role: "system", content: core + "\n\n" + (kind ? builder : conversation) },
+          { role: "user", content: JSON.stringify(data) },
+          ...orderedHistory,
+          { role: "user", content: intake ? "Open the first-plan intake." : message },
+        ],
+      }, modelSignal);
+      if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        throw new Error("Coach unavailable");
+      }
+      let separator = reply ? "\n\n" : "";
+      return await readModelStream(response.body, {
+        signal: modelSignal,
+        onEscalate: kind ? undefined : output.preparing,
+        onText(delta) {
+          emit(separator + delta);
+          separator = "";
+        },
+        onUsage(counts) {
+          logger.log(
+            JSON.stringify({
+              event: "chat-adjust-tokens",
+              model: name,
+              user_id: userId,
+              ms: Date.now() - start,
+              ...counts,
+            }),
+          );
+        },
+      });
+    }
+
+    async function planWithAstra(kind: Kind) {
+      if (intake || (kind === "modify_sessions") !== !!active) throw new Error("Unexpected escalation");
+      const profile = { ...context.profile, ...updates };
+      if (profile.preferred_hard_days == null) {
+        const answer = historicalPreference([...orderedHistory, { role: "user", content: message }]);
+        if (answer) profile.preferred_hard_days = updates.preferred_hard_days = answer;
+      }
+      if (!active) {
+        const french = isFrenchText(message || reply);
+        const missing = missingEssentials(profile, baseline, orderedHistory, today, french);
+        if (missing.length) {
+          if (!reply.trim().endsWith("?")) {
+            emit(
+              (reply ? "\n\n" : "") + (french ? "Peux-tu préciser " : "Could you share ") +
+                missing.join(", ") + (french ? " ?" : "?"),
+            );
+          }
+          return;
         }
       }
-      if (candidate !== null) {
-        if (intake) throw new Error("Unexpected proposal");
-        proposal = validateProposal(candidate, current, today, lib, protectedSessions);
-        if (proposal.payload.plan) {
-          const answers = { ...context.profile, ...updates };
-          const availability = [answers.swim_days, answers.bike_days, answers.run_days];
-          if (
-            !availability.some((d) => Array.isArray(d) && d.length) ||
-            (!context.baseline_90_days.length && answers.current_weekly_hours == null)
-          ) {
-            throw new Error("Missing intake information");
-          }
+      output.preparing();
+      const raceObjective = String(active?.race_objective ?? profile.race_objective);
+      const raceDate = String(active?.race_date ?? profile.race_date).slice(0, 10);
+      const grid = active ? undefined : buildCalendarGrid(
+        planStartDate(today, String(profile.timezone ?? "Europe/Paris"), { raceDate, message }),
+        raceDate,
+        raceObjective,
+      );
+      const { sports, maxDurationBySport } = sportAvailability(profile);
+      const existing = active?.plan_weeks.flatMap((w) => w.plan_sessions) ?? [];
+      if (active && !sports.length) sports.push(...new Set(existing.map((s) => s.sport)));
+      const templates = filterTemplates(lib, {
+        raceObjective,
+        sports,
+        maxDurationBySport,
+        referencedIds: existing.map((s) => s.template_id),
+      });
+      const result = await model(kind, {
+        task: kind,
+        today,
+        profile,
+        plan,
+        baseline_90_days: baseline,
+        metrics: { ...context.metrics, anchors: paceAnchors(profile) },
+        calendar_grid: active ? editGrid(active, today) : grid,
+        template_legend: templateLegend,
+        templates: templates.map(summarizeTemplate),
+      });
+      const catalog = new Map(templates.map((t) => [t.template_id, t]));
+      const options = { availability: profile, warn: (line: string) => logger.warn(line) };
+      proposal = grid
+        ? expandCompactPlan(result.raw, {
+          grid,
+          raceDate,
+          raceObjective,
+          current,
+          today,
+          lib: catalog,
+          ...options,
+        })
+        : validateProposal(result.raw.proposal, active, today, catalog, protectedSessions, options);
+    }
+
+    try {
+      if (direct) {
+        await planWithAstra("create_plan");
+      } else {
+        const luna = await model(null, {
+          ...context,
+          plan,
+          requested_proposal: requiredKind,
+          templates_with_minutes: active
+            ? [...lib.values()].map((
+              { template_id, duration_minutes, sport },
+            ) => [template_id, duration_minutes, classifyTemplate(template_id, sport)])
+            : undefined,
+        });
+        if (!intake) updates = profileUpdates(luna.raw.profile_updates, today);
+        if (luna.route) {
+          await planWithAstra(luna.route);
+        } else if (luna.raw.proposal != null && reply.trim()) {
+          if (!active || intake) throw new Error("Unexpected proposal");
+          proposal = validateProposal(luna.raw.proposal, active, today, lib, protectedSessions, {
+            luna: true,
+          });
+        } else if (!intake && (requiredKind || replyPromisesProposal(reply))) {
+          await planWithAstra(active ? "modify_sessions" : "create_plan");
+        } else if (!reply.trim()) {
+          throw new Error("Empty reply");
         }
       }
     } catch (error) {
-      proposal = null;
-      // Model output can contain health data. Log only the failure category.
+      output.signal.throwIfAborted();
+      // Local validators use static messages. Parser errors can include the input.
       logger.warn(
         JSON.stringify({
           event: "coach-validation",
@@ -190,8 +381,13 @@ export async function coachTurn({
             : "invalid",
         }),
       );
-      reply += (reply ? "\n\n" : "") + proposalFallbackNotice(message, reply);
+      proposal = null;
+      emit((reply ? "\n\n" : "") + proposalFallbackNotice(message, reply));
+    } finally {
+      clearTimeout(timeout);
     }
+
+    output.signal.throwIfAborted();
     const saved = await db.rpc("save_coach_turn", {
       p_user_id: userId,
       p_message: intake ? null : message,
@@ -200,15 +396,17 @@ export async function coachTurn({
       p_proposal: proposal,
     });
     if (saved.error || !saved.data) throw new Error("Unable to save turn");
-    return {
-      reply,
-      card: proposal
-        ? { ...saved.data, kind: proposal.kind, summary: proposal.summary, changes: proposal.changes }
-        : undefined,
-    };
+    return proposal
+      ? {
+        ...saved.data,
+        kind: proposal.kind,
+        summary: proposal.summary,
+        changes: proposal.changes,
+      }
+      : undefined;
   }
 
-  return new Response(upstream.body.pipeThrough(coachStream(persist, logUsage)), {
+  return new Response(coachStream(signal, supportsStatus, run), {
     headers: {
       ...corsHeaders,
       "Content-Type": "text/event-stream; charset=utf-8",

@@ -1,30 +1,31 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import {
-  addDays,
-  coachResponseFormat,
+  astraCreatePlanFormat,
+  astraModifyFormat,
   type Library,
-  requiredProposalKind,
-  responseFormat,
-  validateProposal,
+  lunaResponseFormat,
 } from "../_shared/plan-validation.ts";
-import { coachTurn } from "./turn.ts";
+import { coachTurn, isPlanningReady } from "./turn.ts";
 
 const today = "2026-12-29";
-const confusedReply =
-  "Je réessaie : je peux préparer le plan, mais je ne peux pas appliquer un changement sans proposition de calendrier à valider. Je vais structurer les semaines autour de lundi et vendredi...";
 const history = [
   { role: "assistant", content: "Quel est ton prochain objectif et quelles sont tes disponibilités ?" },
   { role: "user", content: "10 km en moins de 37 min le 21 mars 2027, mon record est de 38:55." },
-  {
-    role: "user",
-    content:
-      "3 à 4 sorties par semaine, environ 60 min en semaine et 120 min le week-end. Je préfère lundi et vendredi, du vélo en milieu de semaine. Pas de blessure.",
-  },
-  { role: "user", content: "Fais-moi le plan." },
-  { role: "assistant", content: "I couldn't prepare that change. Please ask me to try again." },
-  { role: "user", content: "Réessaye" },
-  { role: "assistant", content: confusedReply },
+  { role: "user", content: "Course lundi, vendredi, dimanche. Vélo mercredi. Pas de blessure." },
+  { role: "assistant", content: "Quels jours préfères-tu pour les séances intenses ?" },
 ];
+const goal = { race_objective: "10K", race_date: "2027-03-21", time_objective_minutes: 37 };
+const availability = {
+  run_days: ["Monday", "Friday", "Sunday"],
+  bike_days: ["Wednesday"],
+  mon_duration: 60,
+  wed_duration: 60,
+  fri_duration: 60,
+  sun_duration: 120,
+  preferred_hard_days: ["Friday"],
+};
+const profile = { ...goal, ...availability };
 const olympic = {
   status: "active",
   updated_at: "2026-06-06T10:00:00Z",
@@ -37,148 +38,148 @@ const olympic = {
 const context = {
   today,
   plan: olympic,
-  profile: {},
+  profile: { race_objective: "Olympic", vma: 18, preferred_hard_days: null },
   baseline_90_days: [{ sport: "run", workouts: 35 }],
-};
-const goal = { race_objective: "10K", race_date: "2027-03-21" };
-const availability = {
-  run_days: ["Monday", "Friday", "Sunday"],
-  bike_days: ["Wednesday"],
-  mon_duration: 60,
-  wed_duration: 60,
-  fri_duration: 60,
-  sun_duration: 120,
+  metrics: { as_of: today, run: { d7: { sessions: 2 } }, recent7: [[today, "run", 45, 8]], anchors: {} },
 };
 const lib: Library = new Map();
-function session(day: string, sport = "run", duration_minutes = 60) {
-  const template_id = sport + duration_minutes;
+for (
+  const [template_id, sport, duration_minutes] of [
+    ["RUN_Easy_02", "run", 45],
+    ["BIKE_Easy_01", "bike", 60],
+    ["RUN_Tempo_06", "run", 65],
+    ["SWIM_Easy_01", "swim", 30],
+    ["RACE_OLYMPIC", "race", 132],
+    ["RACE_10K", "race", 45],
+  ] as const
+) {
   lib.set(template_id, {
     template_id,
     sport,
     duration_minutes,
-    segments: [{ label: "work", duration_minutes }],
+    segments: sport === "race"
+      ? [{ label: "work", distance_meters: 10000, rpe: 9 }]
+      : [{ label: "work", duration_minutes }],
   });
-  return {
-    day,
-    sport,
-    template_id,
-    duration_minutes,
-    type: sport === "race" ? "Race" : "Easy",
-    is_brick: false,
-    order_in_day: 0,
-    notes: null,
-  };
 }
-const plan = { ...goal, start_date: "2027-01-04", total_weeks: 11 };
-const create = {
-  kind: "create_plan",
-  summary: "10 km en moins de 37 min",
-  plan,
-  weeks: Array.from({ length: plan.total_weeks }, (_, i) => ({
-    week_number: i + 1,
-    start_date: addDays(plan.start_date, 7 * i),
-    phase: i === 10 ? "Taper" : "Build",
-    is_recovery: false,
-    rest_days: ["Tuesday", "Thursday", "Saturday"],
-    notes: null,
-    sessions: [
-      session("Monday"),
-      session("Wednesday", "bike"),
-      session("Friday"),
-      i === 10 ? session("Sunday", "race", 37) : session("Sunday", "run", 90),
-    ],
-  })),
+const escalation = {
+  escalate_to_planner: "create_plan",
+  reply: "",
+  proposal: null,
+  profile_updates: profile,
+};
+const normal = {
+  escalate_to_planner: null,
+  reply: "A steady run.",
+  proposal: null,
+  profile_updates: null,
 };
 const prepared = {
   reply: "Voici ton plan pour le 10 km. Valide-le pour l'ajouter au calendrier.",
-  proposal: create,
-  profile_updates: { ...goal, ...availability },
+  summary: "10 km en moins de 37 min",
+  weeks: Array.from({ length: 12 }, (_, i) => ({
+    phase: i === 11 ? "Taper" : "Build",
+    is_recovery: false,
+    sessions: i === 11
+      ? [{ d: 6, t: "RACE_10K", b: false, n: null }]
+      : [{ d: 4, t: "RUN_Easy_02", b: false, n: null }],
+  })),
 };
-const empty = { reply: confusedReply, proposal: null, profile_updates: null };
 const upcoming = {
-  ...session("Friday"),
   id: crypto.randomUUID(),
-  completed: false,
+  day: "Friday",
+  sport: "run",
+  type: "Easy",
+  template_id: "RUN_Easy_02",
+  duration_minutes: 45,
+  notes: null,
   matched_workout_id: null,
+  completed: false,
 };
 const active = {
   ...context,
+  profile,
   plan: {
-    ...plan,
-    status: "active",
-    updated_at: "2026-12-28T10:00:00Z",
-    plan_weeks: [{ week_number: 1, start_date: plan.start_date, plan_sessions: [upcoming] }],
+    ...olympic,
+    ...goal,
+    start_date: today,
+    total_weeks: 12,
+    plan_weeks: [{ week_number: 1, start_date: today, plan_sessions: [upcoming] }, {
+      week_number: 2,
+      start_date: "2027-01-04",
+      plan_sessions: [],
+    }],
   },
 };
-
-type Input = Parameters<typeof coachTurn>[0];
-type ModelTurn = { reply: string; proposal: unknown; profile_updates: unknown };
+const move = { op: "move", session_id: upcoming.id, to_day: "Sunday", to_week_number: 1 };
+const edit = { kind: "modify_sessions", summary: "Move the run", operations: [move] };
 const usage = {
   prompt_tokens: 1200,
   completion_tokens: 87,
   prompt_tokens_details: { cached_tokens: 512 },
 };
+const delta = (content: string) =>
+  "data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n";
+const end = (counts: Record<string, unknown> = usage) =>
+  'data: {"choices":[{"finish_reason":"stop"}]}\n\n' +
+  "data: " + JSON.stringify({ choices: [], usage: counts }) + "\n\ndata: [DONE]\n\n";
 
-function streamed(turn: ModelTurn) {
-  const delta = (content: string) =>
-    "data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n";
+function streamed(turn: unknown, counts?: Record<string, unknown>) {
   const raw = JSON.stringify(turn);
-  return new Response(
-    delta(raw.slice(0, 15)) + delta(raw.slice(15)) +
-      'data: {"choices":[{"finish_reason":"stop"}]}\n\n' +
-      "data: " + JSON.stringify({ choices: [], usage }) + "\n\ndata: [DONE]\n\n",
-  );
+  return new Response(raw.match(/.{1,7}/gs)!.map(delta).join("") + end(counts));
 }
 
-function recovered(turn: ModelTurn, finish_reason = "stop") {
-  return Response.json({
-    choices: [{ message: { content: JSON.stringify(turn) }, finish_reason }],
-    usage: { ...usage, completion_tokens: 5200 },
-  });
-}
-
-async function runTurn(
-  primary: ModelTurn,
-  recovery?: Response | Error,
-  overrides: Partial<
-    Pick<Input, "context" | "message" | "orderedHistory" | "intake" | "protectedSessions">
-  > = {},
-) {
-  const calls: Record<string, unknown>[] = [];
-  const saves: Parameters<Input["db"]["rpc"]>[1][] = [];
-  const logs: string[] = [], warnings: string[] = [];
-  const signal = new AbortController().signal;
-  const response = await coachTurn({
+type Input = Parameters<typeof coachTurn>[0];
+type Save = Parameters<Input["db"]["rpc"]>[1];
+type Call = {
+  model: string;
+  reasoning_effort: string;
+  response_format: unknown;
+  messages: Input["orderedHistory"];
+  stream: boolean;
+};
+type Overrides = Partial<
+  Pick<
+    Input,
+    "context" | "intake" | "orderedHistory" | "message" | "supportsStatus" | "protectedSessions"
+  >
+>;
+function startTurn(responses: unknown[], overrides: Overrides = {}) {
+  const calls: Call[] = [], saves: Save[] = [], logs: string[] = [], warnings: string[] = [];
+  const signals: AbortSignal[] = [];
+  const response = coachTurn({
     userId: "athlete",
     context,
     lib,
-    signal,
-    message: "Réessaye",
+    signal: new AbortController().signal,
+    message: "Je préfère le vendredi pour les séances intenses.",
     orderedHistory: history,
     intake: false,
     protectedSessions: new Set(),
     ...overrides,
-    completion(options, requestSignal) {
-      assert.equal(requestSignal, signal);
-      calls.push(options);
-      if (calls.length === 1) return Promise.resolve(streamed(primary));
-      if (recovery instanceof Error) throw recovery;
-      return Promise.resolve(recovery ?? new Response(null, { status: 500 }));
+    completion(options, signal) {
+      signals.push(signal);
+      calls.push(options as Call);
+      const next = responses[calls.length - 1];
+      if (next instanceof Error) throw next;
+      return Promise.resolve(next instanceof Response ? next : streamed(next));
     },
     db: {
       rpc(name, args) {
         assert.equal(name, "save_coach_turn");
         saves.push(args);
-        const data = { chat_message_id: "chat", proposal_id: args.p_proposal ? "card" : null };
-        return Promise.resolve({ data, error: null });
+        return Promise.resolve({
+          data: { chat_message_id: "chat", proposal_id: args.p_proposal ? "card" : null },
+          error: null,
+        });
       },
     },
-    logger: {
-      log: (line) => logs.push(line),
-      warn: (line) => warnings.push(line),
-      error: (line) => assert.fail(line),
-    },
+    logger: { log: (line) => logs.push(line), warn: (line) => warnings.push(line), error: assert.fail },
   });
+  return { response, calls, signals, saves, logs, warnings };
+}
+async function runTurn(responses: unknown[], overrides: Overrides = {}) {
+  const { response, calls, saves, logs, warnings } = startTurn(responses, overrides);
   assert.match(response.headers.get("Content-Type")!, /text\/event-stream/);
   const output = await response.text();
   assert.equal(saves.length, 1);
@@ -190,177 +191,426 @@ async function runTurn(
   assert.equal(visible, saved.p_reply);
   const cards = events.filter((event) => event.startsWith("event: proposal\n"))
     .map((event) => JSON.parse(event.split("data: ")[1]));
-  return { calls, saved, cards, warnings, logs };
+  return { calls, saved, cards, warnings, logs, output };
 }
 
-Deno.test("Réessaye after a failed and then confused turn saves the replacement 10K plan and emits the Apply card", async () => {
-  assert.equal(
-    requiredProposalKind({ intake: false, hasLivePlan: false, message: "Réessaye", history }),
-    "create_plan",
-  );
-  const { calls, saved, cards, warnings } = await runTurn(prepared);
-  assert.equal(calls.length, 1);
-  const [request] = calls;
-  assert.equal(request.stream, true);
-  assert.equal(request.max_completion_tokens, 32768);
-  assert.deepEqual(request.stream_options, { include_usage: true });
-  assert.equal(request.response_format, coachResponseFormat("create_plan"));
-  const messages = request.messages as Input["orderedHistory"];
-  const previous = JSON.parse(messages[1].content).plan;
-  assert.equal(previous.status, "completed");
-  assert.equal(previous.race_objective, "Olympic");
-  assert.equal(previous.plan_weeks, undefined);
-  assert.deepEqual(messages.slice(2, -2), history);
-  assert.equal(messages.at(-2)?.role, "system");
-  assert.match(messages.at(-2)!.content, /create_plan.*proposal: null/);
-  assert.deepEqual(messages.at(-1), { role: "user", content: "Réessaye" });
-  const expected = validateProposal(create, olympic, today, lib);
-  assert.equal(expected.payload.weeks?.length, 11);
-  assert.equal(expected.base_plan_updated_at, olympic.updated_at);
-  assert.deepEqual(saved, {
-    p_user_id: "athlete",
-    p_message: "Réessaye",
-    p_reply: prepared.reply,
-    p_proposal: expected,
-    p_profile: prepared.profile_updates,
-  });
-  assert.deepEqual(cards, [{
-    chat_message_id: "chat",
-    proposal_id: "card",
-    kind: "create_plan",
-    summary: create.summary,
-    changes: expected.changes,
-  }]);
-  assert.deepEqual(warnings, []);
-});
-
-Deno.test("one non-streaming recovery fills a missing proposal and merges only stated intake answers", async () => {
-  const { calls, saved, cards, warnings, logs } = await runTurn(
-    { ...empty, profile_updates: goal },
-    recovered({ ...prepared, profile_updates: { ...availability, race_date: null } }),
-  );
-  assert.equal(calls.length, 2);
-  const [first, retry] = calls;
-  assert.equal(retry.stream, false);
-  assert.equal(retry.stream_options, undefined);
-  assert.equal(retry.max_completion_tokens, 32768);
-  assert.equal(retry.response_format, coachResponseFormat("create_plan"));
-  const messages = retry.messages as Input["orderedHistory"];
-  assert.deepEqual(messages.slice(0, -2), first.messages);
-  assert.deepEqual(messages.at(-2), { role: "assistant", content: confusedReply });
-  assert.equal(messages.at(-1)?.role, "system");
-  assert.match(messages.at(-1)!.content, /create_plan.*profile_updates/);
-  assert.equal(saved.p_reply, confusedReply);
-  assert.deepEqual(saved.p_profile, prepared.profile_updates);
-  assert.deepEqual(saved.p_proposal, validateProposal(create, olympic, today, lib));
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].proposal_id, "card");
-  assert.equal(cards[0].kind, "create_plan");
-  assert.deepEqual(warnings, []);
-  assert.deepEqual(
-    logs.map((line) => JSON.parse(line)),
-    [87, 5200].map((completion_tokens) => ({
-      event: "chat-adjust-tokens",
-      model: "gpt-6-luna",
-      user_id: "athlete",
-      prompt_tokens: 1200,
-      completion_tokens,
-      cached_tokens: 512,
-    })),
-  );
-});
-
-Deno.test("a promise alone recovers a plan even when the primary format was nullable", async () => {
-  const { calls, saved, cards } = await runTurn(empty, recovered(prepared), {
-    message: "Le vendredi me convient.",
-    context: { ...context, plan: null },
-  });
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].response_format, responseFormat);
-  assert.equal(calls[1].response_format, coachResponseFormat("create_plan"));
-  assert.equal(saved.p_proposal?.kind, "create_plan");
-  assert.equal(cards.length, 1);
-});
-
-Deno.test("failed recovery logs only a category, saves the French fallback and never emits a card", async () => {
-  const failures: Array<[Response | Error, string]> = [
-    [recovered(empty), "Missing proposal"],
-    [
-      recovered({ ...prepared, proposal: { ...create, weeks: create.weeks.slice(1) } }),
-      "Incorrect week count",
-    ],
-    [recovered({ ...prepared, profile_updates: goal }), "Missing intake information"],
-    [recovered({ ...prepared, profile_updates: { private: confusedReply } }), "ZodError"],
-    [recovered(prepared, "length"), "Incomplete recovery response"],
-    [new Error(confusedReply), "Proposal recovery failed"],
-    [new Response(confusedReply, { status: 503 }), "Proposal recovery HTTP 503"],
-    [Response.json({ choices: [{ message: { content: confusedReply } }] }), "SyntaxError"],
-  ];
-  for (const [failure, reason] of failures) {
-    const { calls, saved, cards, warnings } = await runTurn(empty, failure);
-    assert.equal(calls.length, 2);
-    assert.equal(saved.p_proposal, null);
-    assert.equal(
-      saved.p_reply,
-      confusedReply + "\n\nJe n'ai pas pu préparer ce changement. Demande-moi de réessayer.",
-    );
-    assert.deepEqual(cards, []);
-    assert.deepEqual(warnings, [JSON.stringify({ event: "coach-validation", reason })]);
-  }
-});
-
-Deno.test("Try again on a live plan requires edits, even with a neutral reply, and respects protected sessions", async () => {
-  const proposal = {
-    kind: "modify_sessions",
-    summary: "Move Friday's run to Saturday",
-    operations: [{ op: "move", session_id: upcoming.id, to_week_number: 1, to_day: "Saturday" }],
-  };
-  for (const protectedSession of [false, true]) {
-    const { calls, saved, cards, warnings } = await runTurn(
-      { ...empty, reply: "Okay." },
-      recovered({ ...prepared, proposal }),
-      {
-        context: active,
-        message: "Try again",
-        protectedSessions: new Set(protectedSession ? [upcoming.id] : []),
-      },
-    );
-    assert.equal(calls.length, 2);
-    for (const call of calls) assert.equal(call.response_format, coachResponseFormat("modify_sessions"));
-    assert.deepEqual(saved.p_profile, {});
-    if (protectedSession) {
-      assert.equal(saved.p_proposal, null);
-      assert.equal(cards.length, 0);
-      assert.match(warnings[0], /Session unavailable/);
-    } else {
-      assert.equal(saved.p_proposal?.kind, "modify_sessions");
-      assert.equal(cards[0].kind, "modify_sessions");
-      assert.deepEqual(warnings, []);
-    }
-  }
-});
-
-Deno.test("ordinary workout questions and initial intake save just the reply without recovery", async () => {
-  for (const intake of [false, true]) {
-    const message = intake ? "" : "How was yesterday's workout?";
-    const reply = intake ? "What is your next goal?" : "Yesterday's workout was a steady run.";
-    const orderedHistory = intake ? [] : history;
-    assert.equal(
-      requiredProposalKind({ intake, hasLivePlan: !intake, message, history: orderedHistory }),
-      null,
-    );
-    const { calls, saved, cards, warnings } = await runTurn({ ...empty, reply }, undefined, {
+Deno.test("ordinary chat, first intake and follow-up questions stream through Luna alone", async () => {
+  for (
+    const [intake, message, reply] of [
+      [false, "How was yesterday's workout?", normal.reply],
+      [true, "", "What is your goal, availability, preferred hard day and any injuries?"],
+      [
+        false,
+        "Je prépare un 10 km.",
+        "Quelle date, quels jours et durées, quelles contraintes et quel jour pour les séances intenses ?",
+      ],
+    ] as const
+  ) {
+    const { calls, saved, cards, warnings, output } = await runTurn([{ ...normal, reply }], {
       intake,
       message,
-      orderedHistory,
-      context: intake ? { ...context, plan: null } : active,
+      orderedHistory: intake ? [] : history,
+      supportsStatus: true,
     });
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].response_format, responseFormat);
+    assert.equal(calls[0].model, "gpt-6-luna");
+    assert.equal(calls[0].reasoning_effort, "none");
+    assert.equal(calls[0].response_format, lunaResponseFormat);
+    assert.match(calls[0].messages[0].content, /ONE concise message/);
     assert.equal(saved.p_message, intake ? null : message);
     assert.equal(saved.p_reply, reply);
     assert.equal(saved.p_proposal, null);
     assert.deepEqual(cards, []);
     assert.deepEqual(warnings, []);
+    assert(!output.includes("event: status"));
+  }
+});
+
+Deno.test("Luna escalation merges intake, streams Astra, saves a single replacement and negotiates status", async () => {
+  for (const supportsStatus of [true, false]) {
+    const { calls, saved, cards, warnings, logs, output } = await runTurn([
+      { ...escalation, reply: "private routing text" },
+      streamed(prepared, { ...usage, completion_tokens_details: { reasoning_tokens: 32 } }),
+    ], { supportsStatus });
+    assert.equal(calls.length, 2);
+    const [luna, astra] = calls;
+    assert.equal(luna.response_format, lunaResponseFormat);
+    assert.equal(astra.model, "gpt-6.3-astra");
+    assert.equal(astra.reasoning_effort, "medium");
+    assert.equal(astra.response_format, astraCreatePlanFormat);
+    assert(luna.stream && astra.stream);
+    assert.match(astra.messages[0].content, /You are Astra/);
+    assert.deepEqual(astra.messages.slice(2, -1), history);
+    const data = JSON.parse(astra.messages[1].content);
+    assert.equal(data.plan.status, "completed");
+    assert.equal(data.plan.plan_weeks, undefined);
+    assert.deepEqual(data.profile, { ...context.profile, ...profile });
+    assert.equal(data.metrics.anchors.goal_pace_sec_km, 222);
+    assert.equal(data.metrics.anchors.vma_paces_sec_km["75"], 267);
+    assert.deepEqual(data.metrics.recent7, context.metrics.recent7);
+    assert.equal(data.calendar_grid.weeks.length, 12);
+    assert.equal(data.calendar_grid.weeks[1].start_date, "2027-01-04");
+    assert.equal(data.calendar_grid.expected_race_template_id, "RACE_10K");
+    assert(data.templates.includes("RACE_10K|45|R|10km@RPE9"));
+    assert(!data.templates.join().includes("SWIM"));
+    assert(!data.templates.join().includes("RACE_OLYMPIC"));
+    assert.equal(data.templates_with_minutes, undefined);
+    assert.equal(saved.p_proposal?.base_plan_updated_at, olympic.updated_at);
+    assert.deepEqual(saved.p_profile, profile);
+    assert.equal(saved.p_reply, prepared.reply);
+    assert.equal(saved.p_proposal?.payload.weeks?.length, 12);
+    const race = saved.p_proposal!.payload.weeks!.at(-1)!.sessions[0];
+    assert.equal(race.type, "Race");
+    assert.deepEqual(race.structure.segments[0].target, { type: "rpe", value: 9 });
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].proposal_id, "card");
+    assert.equal(cards[0].kind, "create_plan");
+    assert.deepEqual(warnings, []);
+    assert(!output.includes("private routing text"));
+    assert(output.includes(": preparing plan\n\n"));
+    assert.equal(output.match(/event: status/g)?.length ?? 0, supportsStatus ? 1 : 0);
+    if (supportsStatus) assert(output.startsWith('event: status\ndata: {"phase":"preparing_plan"}\n\n'));
+    const usageLogs = logs.map((l) => JSON.parse(l));
+    assert.deepEqual(usageLogs.map((l) => l.model), ["gpt-6-luna", "gpt-6.3-astra"]);
+    assert.deepEqual(usageLogs.map((l) => l.reasoning_tokens), [0, 32]);
+    for (const entry of usageLogs) {
+      assert(entry.ms >= 0);
+      assert.equal(entry.cached_tokens, 512);
+      assert.equal(entry.completion_tokens, 87);
+    }
+  }
+});
+
+Deno.test("a final hard-day answer replaces a stale Olympic goal and starts the 10K plan today", async () => {
+  const stale = { ...context.profile, race_date: olympic.race_date };
+  const updates = {
+    ...goal,
+    run_days: ["Tuesday", "Friday", "Sunday"],
+    tue_duration: 75,
+    fri_duration: 60,
+    sun_duration: 120,
+    preferred_hard_days: ["Tuesday"],
+  };
+  const firstWeek = {
+    ...prepared.weeks[0],
+    sessions: [{ d: 1, t: "RUN_Tempo_06", b: false, n: null }],
+  };
+  // Keep the athlete's local time before the 20:00 next-day cutoff.
+  mock.timers.enable({ apis: ["Date"], now: Date.parse(today + "T10:00:00Z") });
+  try {
+    const { calls, saved, cards, warnings } = await runTurn([
+      { ...escalation, profile_updates: updates },
+      { ...prepared, weeks: [firstWeek, ...prepared.weeks.slice(1)] },
+    ], {
+      context: { ...context, profile: stale },
+      orderedHistory: [
+        history[0],
+        history[1],
+        {
+          role: "user",
+          content: "Course mardi 75 min, vendredi 60 min, dimanche 120 min. Pas de blessure.",
+        },
+        history[3],
+      ],
+      message: "Je préfère le mardi pour les séances intenses.",
+    });
+    assert.deepEqual(calls.map((call) => call.model), ["gpt-6-luna", "gpt-6.3-astra"]);
+    const data = JSON.parse(calls[1].messages[1].content);
+    assert.equal(data.task, "create_plan");
+    assert.equal(data.plan.status, "completed");
+    assert.deepEqual(data.profile, { ...stale, ...updates });
+    assert.deepEqual(data.calendar_grid.weeks[0], {
+      week_number: 1,
+      start_date: today,
+      allowed_days: [1, 2, 3, 4, 5, 6],
+    });
+    assert.deepEqual(saved.p_profile, updates);
+    const payload = saved.p_proposal?.payload;
+    assert.equal(payload?.plan?.start_date, today);
+    assert.equal(payload?.plan?.race_objective, goal.race_objective);
+    assert.equal(payload?.plan?.race_date, goal.race_date);
+    assert.equal(payload?.weeks?.[0].sessions[0].day, "Tuesday");
+    assert.equal(cards[0].kind, "create_plan");
+    assert.deepEqual(warnings, []);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+Deno.test("routing is visible before Luna finishes, with no premature persistence", async () => {
+  let push!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const upstream = new Response(
+    new ReadableStream({
+      start(controller) {
+        push = controller;
+      },
+    }),
+  );
+  const { response, calls, saves } = startTurn([upstream, prepared], { supportsStatus: true });
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  const raw = JSON.stringify(escalation);
+  const split = raw.indexOf(",");
+  push.enqueue(encoder.encode(delta(raw.slice(0, split))));
+  assert.match((await reader.read()).value!, /event: status/);
+  assert.equal(calls.length, 1);
+  assert.equal(saves.length, 0);
+  push.enqueue(encoder.encode(delta(raw.slice(split)) + end()));
+  push.close();
+  while (!(await reader.read()).done) { /* drain the stream */ }
+  assert.equal(calls.length, 2);
+  assert.equal(saves.length, 1);
+});
+
+Deno.test("readiness requires a future or current goal, availability, preferred days and volume or history", () => {
+  const ready = (p: Record<string, unknown>) =>
+    isPlanningReady(p, context.baseline_90_days, history, today);
+  assert(ready(profile));
+  assert(ready({ ...profile, preferred_hard_days: [] }));
+  assert(!ready({ ...profile, preferred_hard_days: null }));
+  assert(!ready({ ...profile, race_date: "2026-12-28" }));
+  assert(!ready({ ...profile, race_objective: null }));
+  assert(!ready({ ...profile, run_days: [], bike_days: [] }));
+  assert(!isPlanningReady(profile, [], history, today));
+  assert(isPlanningReady({ ...profile, current_weekly_hours: 0 }, [], history, today));
+  assert(
+    isPlanningReady({ ...profile, preferred_hard_days: null }, context.baseline_90_days, [...history, {
+      role: "user",
+      content: "Mardi",
+    }], today),
+  );
+});
+
+Deno.test("ready short retries and confirmations skip Luna while retries with facts go through Luna", async () => {
+  const ready = { ...context, profile: { ...profile, race_date: goal.race_date + "T00:00:00+00:00" } };
+  for (const message of ["Réessaye", "Try again please", "Fais-moi le plan.", "Oui"]) {
+    const { calls, saved, output } = await runTurn([prepared], {
+      context: ready,
+      message,
+      supportsStatus: true,
+      orderedHistory: [...history, { role: "assistant", content: "Je prépare le plan ?" }],
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].response_format, astraCreatePlanFormat);
+    assert.equal(calls[0].model, "gpt-6.3-astra");
+    assert(output.startsWith("event: status"));
+    assert.equal(saved.p_proposal?.payload.plan?.race_date, goal.race_date);
+    assert.deepEqual(saved.p_profile, {});
+  }
+  const { calls, saved } = await runTurn([{
+    ...escalation,
+    profile_updates: { time_objective_minutes: 39 },
+  }, prepared], { context: ready, message: "Réessaye avec 39 minutes, début demain." });
+  assert.equal(calls.length, 2);
+  assert.equal(saved.p_proposal?.payload.plan?.start_date, "2026-12-30");
+  assert.deepEqual(saved.p_profile, { time_objective_minutes: 39 });
+});
+
+Deno.test("incomplete escalation asks for missing facts without a failed proposal", async () => {
+  const { calls, saved, warnings } = await runTurn([{ ...escalation, profile_updates: goal }], {
+    message: "Build the plan",
+    context: { ...context, baseline_90_days: [] },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(saved.p_proposal, null);
+  assert.deepEqual(saved.p_profile, goal);
+  assert.match(saved.p_reply, /hard-session days/);
+  assert.match(saved.p_reply, /weekly training hours/);
+  assert.match(saved.p_reply, /days per sport/);
+  assert.deepEqual(warnings, []);
+});
+
+Deno.test("a promised but missing proposal or retry recovers in the same stream", async () => {
+  for (
+    const [message, reply] of [["Friday works.", "I'll build the plan."], ["Retry with bike.", "OK."]]
+  ) {
+    const { calls, saved, cards } = await runTurn([
+      { ...normal, reply, profile_updates: profile },
+      prepared,
+    ], { message });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].response_format, astraCreatePlanFormat);
+    assert.equal(saved.p_reply, reply + "\n\n" + prepared.reply);
+    assert.equal(cards.length, 1);
+  }
+});
+
+Deno.test("small edits are Luna-only and respect protected IDs and the four-operation limit", async () => {
+  for (const locked of [false, true]) {
+    const { calls, saved, cards } = await runTurn([{ ...normal, proposal: edit }], {
+      context: active,
+      message: "Move my run to Sunday.",
+      protectedSessions: new Set(locked ? [upcoming.id] : []),
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(cards.length, locked ? 0 : 1);
+    assert.equal(saved.p_proposal?.kind, locked ? undefined : "modify_sessions");
+  }
+  const five = {
+    ...edit,
+    operations: Array.from({ length: 5 }, () => ({
+      op: "add",
+      week_number: 2,
+      day: "Friday",
+      sport: "run",
+      type: "Easy",
+      template_id: "RUN_Easy_02",
+      duration_minutes: 45,
+      notes: null,
+      is_brick: false,
+    })),
+  };
+  const { saved } = await runTurn([{ ...normal, proposal: five }], { context: active });
+  assert.equal(saved.p_proposal, null);
+});
+
+Deno.test("large live adjustments and live retries use the non-null Astra edit schema", async () => {
+  for (const retry of [true, false]) {
+    const { calls, cards, saved, warnings } = await runTurn([
+      retry ? normal : {
+        ...escalation,
+        escalate_to_planner: "modify_sessions",
+        profile_updates: { fri_duration: 45 },
+      },
+      { reply: "Review the schedule.", proposal: edit },
+    ], { context: active, message: retry ? "Try again" : "Rebuild the next two weeks." });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].response_format, astraModifyFormat);
+    const data = JSON.parse(calls[1].messages[1].content);
+    assert.equal(data.profile.fri_duration, retry ? 60 : 45);
+    assert.deepEqual(data.calendar_grid.weeks[0].allowed_days, [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(saved.p_proposal?.payload.operations, [move]);
+    assert.equal(cards[0].kind, "modify_sessions");
+    assert.deepEqual(warnings, []);
+  }
+});
+
+Deno.test("Astra transport and validation failures retain validated answers and localize the notice", async () => {
+  const secret = "private workout details";
+  for (
+    const failure of [
+      new Response(secret, { status: 503 }),
+      new Error(secret),
+      new Response(delta(secret)),
+      { ...prepared, weeks: prepared.weeks.slice(1) },
+      { ...prepared, weeks: [] },
+    ]
+  ) {
+    const { calls, saved, cards, warnings, logs } = await runTurn([escalation, failure]);
+    assert.equal(calls.length, 2);
+    assert.equal(saved.p_proposal, null);
+    assert.deepEqual(saved.p_profile, profile);
+    assert.match(saved.p_reply, /Je n'ai pas pu préparer/);
+    assert.deepEqual(cards, []);
+    assert.equal(warnings.length, 1);
+    assert(![...logs, ...warnings].join().includes(secret));
+  }
+  const { saved } = await runTurn([escalation, new Error(secret)], { message: "Please make the plan." });
+  assert.match(saved.p_reply, /I couldn't prepare/);
+});
+
+Deno.test("invalid intake updates cannot reach Astra or the profile", async () => {
+  const { calls, saved } = await runTurn([{
+    ...escalation,
+    profile_updates: { ...profile, timezone: "UTC" },
+  }]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(saved.p_profile, {});
+  assert.equal(saved.p_proposal, null);
+});
+
+Deno.test("an empty Luna reply still recovers a required proposal with the extracted facts", async () => {
+  const { calls, saved } = await runTurn(
+    [{ ...normal, reply: "", profile_updates: profile }, prepared],
+    {
+      message: "Réessaye",
+    },
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(saved.p_reply, prepared.reply);
+  assert.deepEqual(saved.p_profile, profile);
+  assert.equal(saved.p_proposal?.kind, "create_plan");
+});
+
+Deno.test("a silent planner gets ten-second heartbeats and aborts at the 115-second deadline", async () => {
+  mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  try {
+    let upstreamCancelled = false;
+    const hanging = new Response(
+      new ReadableStream({
+        cancel() {
+          upstreamCancelled = true;
+        },
+      }),
+    );
+    const { response, signals, saves } = startTurn([hanging], {
+      context: { ...context, profile },
+      message: "Réessaye",
+      supportsStatus: true,
+    });
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value!, /event: status/);
+    assert.equal((await reader.read()).value, ": preparing plan\n\n");
+    mock.timers.tick(10000);
+    assert.equal((await reader.read()).value, ": preparing plan\n\n");
+    mock.timers.tick(104999);
+    assert(!signals[0].aborted);
+    mock.timers.tick(1);
+    assert(signals[0].aborted);
+    let output = "";
+    while (true) {
+      const result = await reader.read();
+      if (result.done) break;
+      output += result.value;
+    }
+    assert(upstreamCancelled);
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].p_proposal, null);
+    assert.match(saves[0].p_reply, /Je n'ai pas pu/);
+    assert(output.endsWith("data: [DONE]\n\n"));
+    mock.timers.tick(10000);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+Deno.test("disconnecting cancels the planner without committing an incomplete turn", async () => {
+  const { response, signals, saves } = startTurn([new Response(new ReadableStream())], {
+    context: { ...context, profile },
+    message: "Réessaye",
+    supportsStatus: true,
+  });
+  const reader = response.body!.getReader();
+  await reader.read();
+  await reader.cancel();
+  assert(signals[0].aborted);
+  assert.deepEqual(saves, []);
+});
+
+Deno.test("Astra edits count unchanged bookings against aggregate daily caps", async () => {
+  const add = {
+    op: "add",
+    week_number: 1,
+    day: "Friday",
+    sport: "run",
+    type: "Easy",
+    template_id: "RUN_Easy_02",
+    duration_minutes: 45,
+    notes: null,
+    is_brick: false,
+  };
+  for (const replace of [false, true]) {
+    const operations = replace ? [add, { op: "remove", session_id: upcoming.id }] : [add];
+    const { saved, warnings } = await runTurn([
+      { ...escalation, escalate_to_planner: "modify_sessions", profile_updates: null },
+      { reply: "Review the changes.", proposal: { ...edit, operations } },
+    ], { context: active, message: "Rebuild the next two weeks." });
+    assert.equal(!!saved.p_proposal, replace);
+    if (!replace) {
+      assert.deepEqual(JSON.parse(warnings[0]), {
+        event: "coach-validation",
+        reason: "Daily cap exceeded",
+      });
+    }
   }
 });

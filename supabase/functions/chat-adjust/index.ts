@@ -6,6 +6,8 @@ import { coachTurn } from "./turn.ts";
 serve(async (req, { db, userId, url }) => {
   const body = await req.json().catch(() => null);
   const intake = body?.intake === true;
+  const supportsStatus = body?.supports_status === true ||
+    req.headers.get("x-dromos-stream-version") === "2";
   const message = typeof body?.message === "string" ? body.message.trim() : "";
   if ((!intake && !message) || [...message].length > 1000 || (intake && message)) {
     return json({ error: "Enter a message up to 1000 characters." }, 400);
@@ -15,7 +17,7 @@ serve(async (req, { db, userId, url }) => {
 
   const [profile, planResult, history, lib] = await Promise.all([
     db.from("users").select(
-      "timezone,race_objective,race_date,time_objective_minutes,vma,ftp,css_seconds_per100m,max_hr,experience_years,current_weekly_hours,swim_days,bike_days,run_days,mon_duration,tue_duration,wed_duration,thu_duration,fri_duration,sat_duration,sun_duration",
+      "timezone,race_objective,race_date,time_objective_minutes,preferred_hard_days,vma,ftp,css_seconds_per100m,max_hr,experience_years,current_weekly_hours,swim_days,bike_days,run_days,mon_duration,tue_duration,wed_duration,thu_duration,fri_duration,sat_duration,sun_duration",
     ).eq("id", userId).single(),
     db.from("training_plans").select(
       "status,updated_at,start_date,race_date,race_objective,total_weeks,plan_weeks(week_number,start_date,phase,is_recovery,plan_sessions(id,day,sport,type,template_id,duration_minutes,notes,matched_workout_id,matched_activity_id,feedback))",
@@ -26,7 +28,7 @@ serve(async (req, { db, userId, url }) => {
   ]);
   if (!profile.data || planResult.error || history.error) throw new Error("Context unavailable");
   const today = localDate(profile.data.timezone);
-  const { activities, baseline } = await workoutHistory(db, userId, today);
+  const { activities, baseline, metrics } = await workoutHistory(db, userId, today, profile.data);
   const plan = planResult.data;
   // Never include legacy link IDs or previous generated feedback in the model input.
   const protectedSessions = new Set<string>();
@@ -47,6 +49,7 @@ serve(async (req, { db, userId, url }) => {
           ...s,
           date,
           completed,
+          protected: protectedSessions.has(s.id),
           segments: nearToday ? lib.get(s.template_id)?.segments : undefined,
         };
       }),
@@ -65,10 +68,10 @@ serve(async (req, { db, userId, url }) => {
     profile: profile.data,
     plan: current,
     baseline_90_days: baseline,
+    metrics,
     recent_workouts: activities.slice(0, 16),
     last_three_completed: recent,
     laps: splits.data,
-    templates_with_minutes: [...lib.values()].map((t) => [t.template_id, t.duration_minutes]),
   };
   return coachTurn({
     db,
@@ -76,6 +79,7 @@ serve(async (req, { db, userId, url }) => {
     signal: req.signal,
     userId,
     intake,
+    supportsStatus,
     message,
     orderedHistory,
     context,

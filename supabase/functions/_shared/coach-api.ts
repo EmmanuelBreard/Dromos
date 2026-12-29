@@ -1,9 +1,13 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.90.1";
 
-export const MODEL = "gpt-6-luna";
+export const LUNA_MODEL = "gpt-6-luna";
+export const MODEL = LUNA_MODEL;
+export const ASTRA_MODEL = "gpt-6.3-astra";
+export const ASTRA_REASONING_EFFORT = "medium";
 export const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-dromos-stream-version",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 export function json(body: unknown, status = 200) {
