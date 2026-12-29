@@ -9,8 +9,10 @@ import {
 } from "../_shared/coach-api.ts";
 import {
   addDays,
+  isPlanFinished,
   library,
   profileUpdates,
+  proposalFallbackNotice,
   responseFormat,
   sessionDate,
   validateProposal,
@@ -75,10 +77,20 @@ serve(async (req, { db, userId, url }) => {
   const lapIds = [...new Set([...recent, ...activities.slice(0, 3)].map((a) => a.id))];
   const splits = lapIds.length ? await laps(db, lapIds) : { data: [], error: null };
   if (splits.error) throw splits.error;
+  const planFinished = isPlanFinished(current, today);
+  const hasLivePlan = current?.status === "active" && !planFinished;
   const context = {
     today,
     profile: profile.data,
-    plan: current,
+    plan: planFinished && current
+      ? {
+        status: "completed",
+        start_date: current.start_date,
+        race_date: current.race_date,
+        race_objective: current.race_objective,
+        total_weeks: current.total_weeks,
+      }
+      : current,
     baseline_90_days: baseline,
     recent_workouts: activities.slice(0, 16),
     last_three_completed: recent,
@@ -112,23 +124,26 @@ serve(async (req, { db, userId, url }) => {
           typeof turn.reply !== "string" || !turn.reply.trim() || !turn.reply.startsWith(sent)
         ) throw new Error("Invalid reply");
         reply = turn.reply;
-        if (current?.status !== "active" && !intake) {
+        if (!hasLivePlan && !intake) {
           updates = profileUpdates(turn.profile_updates, today);
         }
         if (turn.proposal !== null) {
           if (intake) throw new Error("Unexpected proposal");
           proposal = validateProposal(turn.proposal, current, today, lib, protectedSessions);
           if (proposal.payload.plan) {
-            const profileWithAnswers = { ...profile.data, ...updates };
             const target = proposal.payload.plan;
+            const profileWithAnswers = {
+              ...profile.data,
+              ...updates,
+              race_objective: target.race_objective,
+              race_date: target.race_date,
+            };
             const availability = [
               profileWithAnswers.swim_days,
               profileWithAnswers.bike_days,
               profileWithAnswers.run_days,
             ];
             if (
-              profileWithAnswers.race_objective !== target.race_objective ||
-              profileWithAnswers.race_date?.slice(0, 10) !== target.race_date ||
               !availability.some((d) => Array.isArray(d) && d.length) ||
               (!baseline.length && profileWithAnswers.current_weekly_hours == null)
             ) {
@@ -149,7 +164,7 @@ serve(async (req, { db, userId, url }) => {
               : "invalid",
           }),
         );
-        reply += (reply ? "\n\n" : "") + "I couldn't prepare that change. Please ask me to try again.";
+        reply += (reply ? "\n\n" : "") + proposalFallbackNotice(message, reply);
       }
       const saved = await db.rpc("save_coach_turn", {
         p_user_id: userId,

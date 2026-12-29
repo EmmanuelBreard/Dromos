@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {
+  isPlanFinished,
   type Library,
   profileUpdates,
+  proposalFallbackNotice,
   responseFormat,
   sessionDate,
   validateProposal,
@@ -201,5 +203,54 @@ Deno.test("edits use the owned session sport and materialized library structure"
   assert.throws(() => validateProposal(modify([{ ...add, sport: "bike" }]), current, today, lib));
   assert.throws(() =>
     validateProposal(modify([update]), current, today, lib, new Set([move.session_id]))
+  );
+});
+
+Deno.test("finished plans can be replaced with create_plan including running objectives", () => {
+  const expired = {
+    status: "active",
+    updated_at: "2026-06-06T10:00:00Z",
+    start_date: "2026-06-08",
+    race_date: "2026-09-19",
+    plan_weeks: [{
+      week_number: 15,
+      start_date: "2026-09-14",
+      plan_sessions: [{
+        ...session,
+        id: crypto.randomUUID(),
+        matched_workout_id: null,
+        completed: true,
+      }],
+    }],
+  };
+  assert.equal(isPlanFinished(expired, "2026-12-29"), true);
+  assert.equal(isPlanFinished(current, today), false);
+  assert.equal(isPlanFinished({ ...current, race_date: "2027-01-10" }, "2027-01-10"), false);
+
+  const runPlan = {
+    ...create,
+    summary: "Plan 10 km sub-37",
+    plan: { start_date: today, race_objective: "10K", race_date: "2027-01-10", total_weeks: 1 },
+  };
+  const ready = validateProposal(runPlan, expired, today, lib);
+  assert.equal(ready.kind, "create_plan");
+  assert.equal(ready.base_plan_updated_at, expired.updated_at);
+  assert.equal(ready.payload.plan?.race_objective, "10K");
+
+  assert.throws(() => validateProposal(modify([move]), expired, today, lib));
+  assert.deepEqual(profileUpdates({ race_objective: "10K", race_date: "2027-03-21" }, today), {
+    race_objective: "10K",
+    race_date: "2027-03-21",
+  });
+});
+
+Deno.test("proposal fallback notice matches French or English conversation language", () => {
+  assert.match(
+    proposalFallbackNotice("Fais-moi un plan 10 km", "Je pars sur un départ le lundi 4 janvier."),
+    /Je n'ai pas pu préparer/,
+  );
+  assert.match(
+    proposalFallbackNotice("Build me a 10K plan", "I will start your plan next Monday."),
+    /I couldn't prepare/,
   );
 });

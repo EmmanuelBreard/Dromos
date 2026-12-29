@@ -12,10 +12,14 @@ import Foundation
 /// Represents the triathlon race distance objective.
 /// Maps directly to the CHECK constraint in the database.
 enum RaceObjective: String, Codable, CaseIterable {
+    case fiveK = "5K"
+    case tenK = "10K"
+    case halfMarathon = "Half Marathon"
+    case marathon = "Marathon"
     case sprint = "Sprint"
-    case ironman = "Ironman"
     case olympic = "Olympic"
     case ironman703 = "Ironman 70.3"
+    case ironman = "Ironman"
 }
 
 // MARK: - User Model

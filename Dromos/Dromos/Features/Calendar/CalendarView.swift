@@ -128,6 +128,19 @@ struct CalendarView: View {
             // the view renders at index 0, then `.task` snaps it to the current week, and
             // the animation scrubs visibly through every intervening week.
             if didInitializeWeekIndex {
+                if plan.isFinished() {
+                    HStack(spacing: 8) {
+                        Image(systemName: "flag.checkered")
+                            .foregroundStyle(.secondary)
+                        Text("This plan has ended. Ask your Coach to build your next plan.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.08))
+                }
                 CalendarWeekHeader(
                     weekNumber: currentWeek.weekNumber,
                     totalWeeks: plan.planWeeks.count,

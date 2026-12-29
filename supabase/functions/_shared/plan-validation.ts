@@ -11,7 +11,7 @@ export const days = [
   "Sunday",
 ] as const;
 const day = z.enum(days);
-const objective = z.enum(["Sprint", "Olympic", "Ironman 70.3", "Ironman"]);
+const objective = z.enum(["5K", "10K", "Half Marathon", "Marathon", "Sprint", "Olympic", "Ironman 70.3", "Ironman"]);
 const sport = z.enum(["run", "bike", "swim", "strength", "race"]);
 const integer = z.int();
 const notes = z.string().max(2000).nullable();
@@ -211,7 +211,27 @@ export interface PlanContext {
   status: string;
   updated_at: string;
   start_date?: string;
+  race_date?: string | null;
   plan_weeks: Array<{ week_number: number; start_date: string; plan_sessions: Scheduled[] }>;
+}
+
+export function isPlanFinished(current: PlanContext | null, today: string): boolean {
+  if (!current || current.status !== "active") return false;
+  if (current.race_date && current.race_date.slice(0, 10) >= today) return false;
+  if (!current.plan_weeks.length) return true;
+  return current.plan_weeks.every((w) => sessionDate(w.start_date, "Sunday") < today);
+}
+
+export function isFrenchText(text: string): boolean {
+  return /[àâäçéèêëîïôöùûüœæ]/i.test(text) ||
+    /\b(je|tu|nous|vous|les|des|pour|avec|semaine|séance|vélo|objectif|merci|bonjour|salut|demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b/i
+      .test(text);
+}
+
+export function proposalFallbackNotice(message: string, reply: string): string {
+  return isFrenchText(reply || message)
+    ? "Je n'ai pas pu préparer ce changement. Demande-moi de réessayer."
+    : "I couldn't prepare that change. Please ask me to try again.";
 }
 function label(
   date: string,
@@ -240,7 +260,10 @@ export function validateProposal(
   const base = { kind: p.kind, summary: p.summary, base_plan_updated_at: current?.updated_at ?? null };
   const changes: Array<{ before: string | null; after: string | null }> = [];
   if (p.kind === "create_plan") {
-    if (current && (current.status !== "failed" || current.plan_weeks.length)) {
+    const canReplace = !current ||
+      (current.status === "failed" && !current.plan_weeks.length) ||
+      isPlanFinished(current, today);
+    if (!canReplace) {
       throw new Error("Plan exists");
     }
     const { plan, weeks } = preparePlan(p, lib, today);
@@ -251,7 +274,7 @@ export function validateProposal(
     }
     return { ...base, changes, payload: { plan, weeks } };
   }
-  if (current?.status !== "active") throw new Error("No active plan");
+  if (current?.status !== "active" || isPlanFinished(current, today)) throw new Error("No active plan");
   const touched = new Set<string>();
   const destination = (number: number, day: string) => {
     const week = current.plan_weeks.find((w) => w.week_number === number);

@@ -2,6 +2,7 @@
 import SwiftUI
 
 struct EmptyHomeHero: View {
+    var isPlanFinished: Bool = false
     let openCoach: () -> Void
 
     var body: some View {
@@ -17,13 +18,15 @@ struct EmptyHomeHero: View {
                 .foregroundColor(.accentColor)
 
             // Headline
-            Text("Build your first plan")
+            Text(isPlanFinished ? "Plan complete" : "Build your first plan")
                 .font(.title)
                 .fontWeight(.bold)
                 .multilineTextAlignment(.center)
 
             // Body copy
-            Text("Tell us your race goal and we'll build a tailored plan around the time you have.")
+            Text(isPlanFinished
+                ? "Your last plan has ended. Talk to your Coach to build a new plan from your recent workouts."
+                : "Tell us your race goal and we'll build a tailored plan around the time you have.")
                 .font(.body)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

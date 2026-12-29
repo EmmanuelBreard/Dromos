@@ -93,8 +93,13 @@ struct HomeView: View {
     /// or the index is out of bounds (defensive — should not happen in practice).
     // TODO(DRO-241): cache this — body eval calls it multiple times per render and each
     // call is O(N) over plan weeks. Pass as a parameter or memoize on plan.id change.
+    private var activePlan: TrainingPlan? {
+        guard let plan = planService.trainingPlan, !plan.isFinished() else { return nil }
+        return plan
+    }
+
     private var currentWeek: PlanWeek? {
-        guard let plan = planService.trainingPlan else { return nil }
+        guard let plan = activePlan else { return nil }
         let idx = plan.currentWeekIndex()
         guard plan.planWeeks.indices.contains(idx) else { return nil }
         return plan.planWeeks[idx]
@@ -115,7 +120,7 @@ struct HomeView: View {
                         if let message = repository.errorMessage ?? repository.feedbackMessage {
                             Text(message).font(.footnote).foregroundStyle(.secondary)
                         }
-                        if let _ = planService.trainingPlan {
+                        if activePlan != nil {
                             SportProgressStrip(totals: sportTotalsForStrip())
                             WeekDayStrip(
                                 days: weekPills(selected: selectedDay),
@@ -168,7 +173,7 @@ struct HomeView: View {
                         } else {
                             // Empty state takes the whole canvas — strip + week-strip are hidden
                             // because the user has no plan to derive them from.
-                            EmptyHomeHero(openCoach: openCoach)
+                            EmptyHomeHero(isPlanFinished: planService.trainingPlan?.isFinished() ?? false, openCoach: openCoach)
                             if !activities.isEmpty {
                                 Text("Recent workouts").font(.headline)
                                 unscheduledCards(activities)
@@ -476,7 +481,7 @@ struct HomeView: View {
     ///
     private func loadCompletionAndTotals() async {
         guard let week = currentWeek else {
-            let from = calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+            let from = calendar.date(byAdding: .day, value: -14, to: Date()) ?? Date()
             let to = calendar.date(byAdding: .day, value: 1, to: Date()) ?? Date()
             let recent = await repository.fetchActivities(from: from, to: to)
             if currentWeek == nil { activities = Array(recent.reversed()) }

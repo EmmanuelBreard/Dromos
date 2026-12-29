@@ -329,6 +329,22 @@ struct TrainingPlan: Codable, Identifiable {
 
     // MARK: - Navigation Helpers
 
+    /// Returns true when the plan's last week and race date are both before today.
+    func isFinished(asOf date: Date = Date()) -> Bool {
+        let calendar = Calendar.current
+        let startOfToday = calendar.startOfDay(for: date)
+        if let race = raceDateAsDate, calendar.startOfDay(for: race) >= startOfToday {
+            return false
+        }
+        guard let lastWeek = planWeeks.max(by: { $0.weekNumber < $1.weekNumber }),
+              let anchor = lastWeek.startDateAsDate else {
+            return true
+        }
+        let lastWeekStart = Weekday.monday.date(relativeTo: anchor)
+        let afterLastWeek = calendar.date(byAdding: .day, value: 7, to: lastWeekStart) ?? lastWeekStart
+        return startOfToday >= afterLastWeek
+    }
+
     /// Calculates which week index contains today's date.
     /// Falls back to Week 1 (index 0) if before plan start, last week if after plan end.
     func currentWeekIndex() -> Int {
