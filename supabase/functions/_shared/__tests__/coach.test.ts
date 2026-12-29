@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import {
+  coachResponseFormat,
   isPlanFinished,
   type Library,
   profileUpdates,
   proposalFallbackNotice,
+  replyPromisesProposal,
+  requiredProposalKind,
   responseFormat,
   sessionDate,
   validateProposal,
@@ -253,4 +256,108 @@ Deno.test("proposal fallback notice matches French or English conversation langu
     proposalFallbackNotice("Build me a 10K plan", "I will start your plan next Monday."),
     /I couldn't prepare/,
   );
+});
+
+Deno.test("required Coach schemas accept only the selected proposal kind", () => {
+  assert.equal(coachResponseFormat(), responseFormat);
+  for (const kind of ["create_plan", "modify_sessions"] as const) {
+    const { strict, schema } = coachResponseFormat(kind).json_schema;
+    assert.equal(strict, true);
+    assert.deepEqual(schema.required, ["reply", "proposal", "profile_updates"]);
+    const proposal = schema.properties?.proposal;
+    assert(proposal && typeof proposal === "object");
+    assert.equal(proposal.type, "object");
+    assert.equal(proposal.anyOf, undefined);
+    assert(proposal.required?.includes("kind"));
+    assert.deepEqual(proposal.properties?.kind, { type: "string", const: kind });
+  }
+  const optional = responseFormat.json_schema.schema.properties?.proposal;
+  assert(optional && typeof optional === "object");
+  assert(optional.anyOf?.some((option) => typeof option === "object" && option.type === "null"));
+});
+
+Deno.test("a first plan request after the assistant intake opener allows follow-up questions", () => {
+  const history = [{ role: "assistant", content: "Quel est ton prochain objectif ?" }];
+  const message = "Peux-tu me faire un plan 10 km ?";
+  assert.equal(requiredProposalKind({ intake: false, hasLivePlan: false, history, message }), null);
+});
+
+Deno.test("retries use plan status even after an unrelated assistant message", () => {
+  const history = [
+    { role: "user", content: "Je prépare un 10 km." },
+    { role: "assistant", content: "Quels jours préfères-tu ?" },
+  ];
+  const input = { intake: false, hasLivePlan: false, history, message: "Réessaye" };
+  for (
+    const message of ["Réessaye", "RÉESSAIE !", "retry", "Try again please", "Recommence", "Relance"]
+  ) {
+    assert.equal(requiredProposalKind({ ...input, message }), "create_plan", message);
+    assert.equal(
+      requiredProposalKind({ ...input, message, hasLivePlan: true }),
+      "modify_sessions",
+      message,
+    );
+  }
+  for (
+    const message of [
+      "Fais-moi un plan de course",
+      "Fais moi le plan",
+      "Peux-tu me faire un plan ?",
+      "Propose-moi un plan",
+      "Génère mon plan",
+      "Crée un plan 10 km",
+      "Repropose le plan",
+      "Build my plan",
+      "Create a plan",
+      "Generate a new plan",
+      "Make me a plan",
+      "Propose a plan",
+    ]
+  ) {
+    assert.equal(requiredProposalKind({ ...input, message }), "create_plan", message);
+    assert.equal(requiredProposalKind({ ...input, message, hasLivePlan: true }), null, message);
+  }
+  assert.equal(requiredProposalKind({ ...input, history: [] }), null);
+  assert.equal(requiredProposalKind({ ...input, intake: true }), null);
+  assert.equal(
+    requiredProposalKind({ ...input, message: "Comment était ma séance hier ?", hasLivePlan: true }),
+    null,
+  );
+  assert.equal(requiredProposalKind({ ...input, message: "Quel est le but de ce plan ?" }), null);
+});
+
+Deno.test("empty promises in French and English are distinct from advice and intake", () => {
+  for (
+    const reply of [
+      "Je vais structurer les semaines autour du lundi.",
+      "Je prépare le plan.",
+      "Je vais préparer ça.",
+      "Voici le plan.",
+      "Je réessaie de proposer le calendrier.",
+      "Je ne peux pas appliquer ce changement sans proposition de calendrier.",
+      "Je réessaie : je peux préparer le plan, mais je ne peux pas appliquer un changement sans proposition de calendrier à valider. Je vais structurer les semaines...",
+      "I can't apply this without a calendar proposal. Try again?",
+      "I will prepare it.",
+      "I’ll build the plan.",
+      "I'm going to generate your schedule.",
+      "I'm preparing the plan.",
+      "Here is your plan.",
+      "I'm retrying the calendar proposal.",
+    ]
+  ) assert.equal(replyPromisesProposal(reply), true, reply);
+  for (
+    const reply of [
+      "Je peux préparer le plan.",
+      "I can build a plan for your 10K.",
+      "Je peux te préparer un plan pour ton 10 km, mais quels jours es-tu disponible ?",
+      "I can build a plan for your 10K — which days are you available?",
+      "Je vais te préparer un plan. Quels jours es-tu disponible ?  ",
+      "I'll prepare your plan. Which days are you available?",
+      "What is your goal and how many days are you available?",
+      "Ton plan actuel comporte trois sorties par semaine.",
+      "Je te propose de ralentir si tu es fatigué.",
+      "Voici tes temps au tour. La séance correspond au plan.",
+      "Yesterday's run went according to plan.",
+    ]
+  ) assert.equal(replyPromisesProposal(reply), false, reply);
 });

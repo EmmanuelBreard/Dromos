@@ -17,6 +17,18 @@ export function replyPrefix(raw: string) {
   }
 }
 
+export function tokenCounts(usage: {
+  prompt_tokens: number;
+  completion_tokens: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+}) {
+  return {
+    prompt_tokens: usage.prompt_tokens,
+    completion_tokens: usage.completion_tokens,
+    cached_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0,
+  };
+}
+
 export function coachStream(
   persist: (raw: string, reply: string) => Promise<{ reply: string; card?: unknown }>,
   usage: (counts: Record<string, number>) => void,
@@ -50,13 +62,7 @@ export function coachStream(
         }
         const event = JSON.parse(payload);
         if (event.error) throw new Error("Stream failed");
-        if (event.usage) {
-          usage({
-            prompt_tokens: event.usage.prompt_tokens,
-            completion_tokens: event.usage.completion_tokens,
-            cached_tokens: event.usage.prompt_tokens_details?.cached_tokens ?? 0,
-          });
-        }
+        if (event.usage) usage(tokenCounts(event.usage));
         const choice = event.choices?.[0];
         if (choice?.finish_reason === "stop") stopped = true;
         const content = choice?.delta?.content;

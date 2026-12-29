@@ -299,13 +299,13 @@ Deno.test("library map: all top-level sports are indexed", async () => {
   assertEquals(keys.includes("bike"), true);
   assertEquals(keys.includes("run"), true);
   assertEquals(keys.includes("race"), true);
-  // No strength key (stripped in Phase 1)
-  assertEquals(keys.includes("strength"), false);
+  assertEquals(keys.includes("strength"), true);
 
   // Spot-check known template IDs exist
   assertExists(map.get("SWIM_Easy_01"));
   assertExists(map.get("BIKE_Easy_01"));
   assertExists(map.get("RUN_Tempo_01"));
+  assertEquals(map.get("STRENGTH_NOTES_ONLY")?.segments, []);
 });
 
 Deno.test("materialize: never emits both duration_minutes and distance_meters on same segment", () => {

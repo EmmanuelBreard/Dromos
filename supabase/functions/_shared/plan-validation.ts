@@ -77,14 +77,19 @@ const operation = z.union([
     is_brick: z.boolean(),
   }),
 ]);
-const proposal = z.union([
-  z.strictObject({ kind: z.literal("create_plan"), summary, plan, weeks: z.array(week).min(1).max(60) }),
-  z.strictObject({
-    kind: z.literal("modify_sessions"),
-    summary,
-    operations: z.array(operation).min(1).max(50),
-  }),
-]);
+const createPlan = z.strictObject({
+  kind: z.literal("create_plan"),
+  summary,
+  plan,
+  weeks: z.array(week).min(1).max(60),
+});
+const modifySessions = z.strictObject({
+  kind: z.literal("modify_sessions"),
+  summary,
+  operations: z.array(operation).min(1).max(50),
+});
+const proposal = z.union([createPlan, modifySessions]);
+type ProposalKind = z.infer<typeof proposal>["kind"];
 
 const availability = z.array(day).max(7).nullable();
 const duration = integer.min(30).max(420).nullable();
@@ -104,26 +109,81 @@ const intake = z.strictObject({
   current_weekly_hours: z.number().min(0).max(25).nullable(),
 });
 
-const output = z.strictObject({
-  reply: z.string(),
-  proposal: proposal.nullable(),
-  profile_updates: intake.nullable(),
-});
-export const responseFormat = {
-  type: "json_schema",
-  json_schema: {
-    name: "coach_turn",
-    strict: true,
-    schema: z.toJSONSchema(output, {
-      target: "draft-7",
-      // Keep string length checks in the server parser for model schema compatibility.
-      override: ({ jsonSchema }) => {
-        delete jsonSchema.minLength;
-        delete jsonSchema.maxLength;
-      },
-    }),
-  },
+function turnFormat(proposal: z.ZodType) {
+  const output = z.strictObject({
+    reply: z.string(),
+    proposal,
+    profile_updates: intake.nullable(),
+  });
+  return {
+    type: "json_schema",
+    json_schema: {
+      name: "coach_turn",
+      strict: true,
+      schema: z.toJSONSchema(output, {
+        target: "draft-7",
+        // Keep string length checks in the server parser for model schema compatibility.
+        override: ({ jsonSchema }) => {
+          delete jsonSchema.minLength;
+          delete jsonSchema.maxLength;
+        },
+      }),
+    },
+  };
+}
+export const responseFormat = turnFormat(proposal.nullable());
+const requiredFormats = {
+  create_plan: turnFormat(createPlan),
+  modify_sessions: turnFormat(modifySessions),
 };
+
+export function coachResponseFormat(required?: ProposalKind) {
+  return required ? requiredFormats[required] : responseFormat;
+}
+
+function normalizedText(text: string) {
+  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "")
+    .replace(/[’‘]/g, "'").replace(/\s+/g, " ");
+}
+
+export function requiredProposalKind(input: {
+  intake: boolean;
+  hasLivePlan: boolean;
+  message: string;
+  history: Array<{ role: string; content: string }>;
+}): ProposalKind | null {
+  if (input.intake || !input.history.some((m) => m.role === "user")) return null;
+  const text = normalizedText(input.message);
+  // A previous attempt can have buried the fallback notice several turns back.
+  if (/\b(?:re-?essa(?:ie|ye)[rz]?|retry|try again|recommence[rz]?|relance[rz]?)\b/.test(text)) {
+    return input.hasLivePlan ? "modify_sessions" : "create_plan";
+  }
+  const requestsPlan =
+    /\b(?:(?:fais|propose)[ -]?moi|fais (?:un|le|mon)|me faire|(?:re)?(?:genere|cree|propose|prepare)[rz]?|build|create|generate|make)\b.*\bplan\b/;
+  return !input.hasLivePlan && requestsPlan.test(text) ? "create_plan" : null;
+}
+
+export function replyPromisesProposal(reply: string): boolean {
+  const text = normalizedText(reply);
+  if (/\b(?:sans proposition de calendrier|without a calendar proposal)\b/.test(text)) return true;
+  if (text.trim().endsWith("?")) return false;
+  if (/\bje vais (?:te )?(?:structurer|preparer)\b/.test(text)) return true;
+  if (/\bi(?: will|'ll) (?:prepare|structure)\b/.test(text)) return true;
+
+  // Tie less specific wording, such as "je te propose", to a plan in the same sentence.
+  const subject = /\b(?:plan|programme|calendrier|planning|proposition|schedule|calendar|proposal)\b/;
+  const french =
+    /\bje (?:vais )?(?:(?:te|vous) )?(?:preparer?|structurer?|proposer?|creer?|generer?|construi(?:s|re)|reessaie|reessayer?|relancer?)\b/;
+  const english =
+    /\bi(?: will|'ll|(?: am|'m) going to)? (?:prepare|structure|propose|build|create|generate|retry|try again)\b/;
+  const ongoing =
+    /\bi(?: am|'m) (?:preparing|structuring|proposing|building|creating|generating|retrying|trying again)\b/;
+  return text.split(/[.!?]/).some((sentence) =>
+    subject.test(sentence) &&
+    (french.test(sentence) || english.test(sentence) || ongoing.test(sentence) ||
+      /\b(?:voici|here is|here's)\b/.test(sentence))
+  );
+}
 
 export function profileUpdates(raw: unknown, today: string) {
   const parsed = intake.partial().parse(raw ?? {});
