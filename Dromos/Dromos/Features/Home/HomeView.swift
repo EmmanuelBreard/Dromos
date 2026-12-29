@@ -8,7 +8,7 @@
 
 import SwiftUI
 
-/// Today screen ("Home" tab).
+/// Today tab.
 ///
 /// Top → bottom layout:
 /// 1. `SportProgressStrip` — week-to-date completion vs. plan, by sport.

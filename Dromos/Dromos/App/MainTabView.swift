@@ -33,7 +33,7 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: tabSelection) {
-            Tab("Home", systemImage: "house", value: .home) {
+            Tab("Today", systemImage: "figure.run", value: .home) {
                 HomeView(authService: authService, planService: planService, profileService: profileService,
                          repository: health.repository, homeReset: $homeReset,
                          openCoach: { selectedTab = .coach }, refresh: sync)
