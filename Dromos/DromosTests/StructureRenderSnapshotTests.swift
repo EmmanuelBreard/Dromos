@@ -253,7 +253,7 @@ final class StructureRenderSnapshotTests: XCTestCase {
     func test_athleteMissingMaxHr_hrZoneShowsFallbackLabel() {
         let str = svc.displayString(for: .hrZone(value: 3), sport: "run",
                                     ftp: nil, vma: nil, css: nil, maxHr: nil)
-        XCTAssertEqual(str, "Z3 (set max HR in profile)")
+        XCTAssertEqual(str, "Z3 HR (set max HR in profile)")
     }
 
     func test_targetNil_intensityIsNil_displayIsNil() {

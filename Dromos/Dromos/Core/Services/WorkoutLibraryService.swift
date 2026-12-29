@@ -900,7 +900,10 @@ final class WorkoutLibraryService {
             // Derive from hrZoneBounds midpoints so bar height and bar color share one source of truth.
             let idx = max(0, min(value - 1, Self.hrZoneBounds.count - 1))
             let b = Self.hrZoneBounds[idx]
-            return clampIntensity(((b.lo + b.hi) / 2.0) * 100.0)
+            // Average the bounds in whole percent first: (0.50 + 0.65) * 100 is 57.4999… in binary floating point,
+            // which rounded down to 57 instead of the intended 58.
+            let midpoint = ((b.lo * 100.0).rounded() + (b.hi * 100.0).rounded()) / 2.0
+            return clampIntensity(midpoint)
         case let .hrPctMax(value, min, max):
             return clampIntensity(forPctMid(value: value, min: min, max: max))
         case let .powerWatts(value, min, max):
