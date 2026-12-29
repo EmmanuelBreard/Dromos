@@ -29,19 +29,9 @@ struct UnscheduledActivityCard: View {
     /// position within a multi-activity day (mirrors `TodayCompletedCard` behavior).
     let sequenceContext: (index: Int, total: Int)?
 
-    @State private var loadedSplits: (activityID: UUID, splits: WorkoutSplits)?
-
-    /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
-    @StateObject private var repository = ActivityRepository()
-
     // MARK: - Body
 
     var body: some View {
-        let splits = loadedSplits?.activityID == activity.id ? loadedSplits?.splits : nil
-        let display = CompletedWorkoutDisplay.resolve(
-            structure: nil, template: nil, lapCount: splits?.laps.count
-        )
-
         VStack(alignment: .leading, spacing: 16) {
             header
 
@@ -54,17 +44,7 @@ struct UnscheduledActivityCard: View {
             .kerning(-0.4)
             .foregroundColor(.primary)
 
-            ActualMetricsView(activity: activity)
-
-            if display == .splits, let splits {
-                CompletedSegmentGraphView(
-                    splits: splits,
-                    vma: vma,
-                    ftp: ftp,
-                    css: css,
-                    maxHr: maxHr
-                )
-            }
+            CompletedActivityMetrics(activity: activity, vma: vma, ftp: ftp, css: css, maxHr: maxHr)
 
             if let polyline = activity.routePolyline, !polyline.isEmpty {
                 mapBlock(polyline: polyline)
@@ -76,13 +56,6 @@ struct UnscheduledActivityCard: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(Color.cardSurface)
         )
-        // Re-fires whenever the activity changes (e.g. day swipe updates the card).
-        // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
-        .task(id: activity.id) {
-            let result = await repository.fetchLaps(activityId: activity.id)
-            guard !Task.isCancelled else { return }
-            loadedSplits = (activity.id, WorkoutSplits(laps: result, sport: activity.normalizedSport))
-        }
     }
 
     // MARK: - Header

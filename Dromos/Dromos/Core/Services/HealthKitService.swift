@@ -124,7 +124,10 @@ final class HealthKitService: ObservableObject {
             repeat {
                 retry = false
                 do {
-                    try await pullChanges(userId: userId)
+                    let checkpoint = HealthKitSyncCheckpoint(userId: userId, defaults: defaults)
+                    hasWorkouts = try await checkpoint.run {
+                        try await pullChanges(userId: userId, checkpoint: checkpoint)
+                    }
                     guard owner == userId else { return }
                     waitingForUnlock = false
                     errorMessage = nil
@@ -143,18 +146,13 @@ final class HealthKitService: ObservableObject {
         await task.value
     }
 
-    private func pullChanges(userId: UUID) async throws {
-        let key = "health.anchor.\(userId)"
-        let from = defaults.object(forKey: key + ".start") as? Date
-            ?? Date().addingTimeInterval(-90 * 86_400)
-        defaults.set(from, forKey: key + ".start")
-        let predicate = HKQuery.predicateForSamples(withStart: from, end: nil, options: .strictStartDate)
-        var anchor = defaults.data(forKey: key).flatMap {
+    private func pullChanges(userId: UUID, checkpoint: HealthKitSyncCheckpoint) async throws -> Bool {
+        let predicate = HKQuery.predicateForSamples(withStart: checkpoint.start, end: nil, options: .strictStartDate)
+        var anchor = checkpoint.anchor.flatMap {
             try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: $0)
         }
 
-        // HealthKit's change log is our durable offline queue. Commit one page at a time,
-        // never persisting a second, potentially backed-up copy of the health samples.
+        // Only checkpoint the anchor. HealthKit keeps the samples for retries.
         while true {
             try Task.checkCancellation()
             let descriptor = HKAnchoredObjectQueryDescriptor(
@@ -163,24 +161,25 @@ final class HealthKitService: ObservableObject {
             let page = try await descriptor.result(for: store)
             for workout in page.addedSamples {
                 try Task.checkCancellation()
-                let (activity, laps) = try await enrich(workout, userId: userId)
-                try await repository.upload(activity, laps: laps)
+                let upload = try await enrich(workout, userId: userId)
+                try Task.checkCancellation()
+                try await repository.upload(upload)
             }
             for deletion in page.deletedObjects {
                 try Task.checkCancellation()
                 try await repository.delete(userId: userId, externalId: deletion.uuid)
             }
             let data = try NSKeyedArchiver.archivedData(withRootObject: page.newAnchor, requiringSecureCoding: true)
-            defaults.set(data, forKey: key)
+            checkpoint.uploadedPage(anchor: data)
             anchor = page.newAnchor
             if page.addedSamples.count + page.deletedObjects.count < 20 { break }
         }
         let recent = HKSampleQueryDescriptor(predicates: [.workout(predicate)], sortDescriptors: [], limit: 1)
         let samples = try await recent.result(for: store)
-        hasWorkouts = !samples.isEmpty
+        return !samples.isEmpty
     }
 
-    private func enrich(_ workout: HKWorkout, userId: UUID) async throws -> (WorkoutActivity, [WorkoutLap]) {
+    private func enrich(_ workout: HKWorkout, userId: UUID) async throws -> HealthKitUpload {
         let revision = workout.sourceRevision
         let source = revision.source
         let zone = (workout.metadata?[HKMetadataKeyTimeZone] as? String).flatMap(TimeZone.init(identifier:)) ?? .current
@@ -229,34 +228,38 @@ final class HealthKitService: ObservableObject {
         activity.routePolyline = try await route(predicate: associated)
         let events = workout.workoutEvents ?? []
         let laps = events.filter { $0.type == .lap }
-        let markers = (laps.isEmpty ? events.filter { $0.type == .segment } : laps)
-            .sorted { $0.dateInterval.start < $1.dateInterval.start }
-        guard !markers.isEmpty else { return (activity, []) }
+        let segmentEvents = events.filter { $0.type == .segment }
+        let markers = laps.isEmpty ? segmentEvents : laps
+        let workoutInterval = DateInterval(start: workout.startDate, end: workout.endDate)
+        let activities = workout.workoutActivities
+        let activityIntervals = SegmentSelection.activityIntervals(
+            activities.map { ($0.startDate, $0.endDate) }, workoutEnd: workout.endDate
+        )
 
         var samples: [HKQuantityTypeIdentifier: [HKQuantitySample]] = [:]
-        for metric in [distance, power, .heartRate, .cyclingCadence, .stepCount] {
-            let query = HKSampleQueryDescriptor(
-                predicates: [.quantitySample(type: HKQuantityType(metric), predicate: associated)], sortDescriptors: []
-            )
-            samples[metric] = try await query.result(for: store)
-        }
-        var splits: [WorkoutLap] = []
-        var cursor = workout.startDate
-        var intervals: [DateInterval] = []
-        for marker in markers {
-            let interval = marker.dateInterval
-            let start = max(cursor, interval.duration > 0 ? interval.start : cursor)
-            let end = min(interval.end, workout.endDate)
-            if end > start {
-                intervals.append(DateInterval(start: start, end: end))
-                cursor = end
+        if !markers.isEmpty || activityIntervals.count >= 2 {
+            var metrics: Set<HKQuantityTypeIdentifier> = [distance, power, .heartRate, .cyclingCadence, .stepCount]
+            if workout.workoutActivityType == .swimBikeRun {
+                metrics.formUnion([.distanceSwimming, .distanceCycling, .cyclingPower])
+            }
+            for metric in metrics {
+                let query = HKSampleQueryDescriptor(
+                    predicates: [.quantitySample(type: HKQuantityType(metric), predicate: associated)], sortDescriptors: []
+                )
+                samples[metric] = try await query.result(for: store)
             }
         }
-        if cursor < workout.endDate { intervals.append(DateInterval(start: cursor, end: workout.endDate)) }
-        for interval in intervals {
+
+        func metrics(for interval: DateInterval, index: Int, sport: String) -> WorkoutLap {
+            let distance: HKQuantityTypeIdentifier = sport == "bike" ? .distanceCycling :
+                (sport == "swim" ? .distanceSwimming : .distanceWalkingRunning)
+            let power: HKQuantityTypeIdentifier = sport == "bike" ? .cyclingPower : .runningPower
             func values(_ metric: HKQuantityTypeIdentifier, _ unit: HKUnit) -> [Double] {
                 (samples[metric] ?? []).compactMap { sample in
-                    guard sample.startDate < interval.end, sample.endDate >= interval.start else { return nil }
+                    // A point sample belongs to the interval starting at that instant.
+                    // A duration sample ending there belongs to the preceding interval.
+                    guard sample.startDate < interval.end,
+                          sample.endDate > interval.start || sample.startDate == interval.start else { return nil }
                     let value = sample.quantity.doubleValue(for: unit)
                     if metric == distance || metric == .stepCount, sample.endDate > sample.startDate {
                         let overlap = min(interval.end, sample.endDate).timeIntervalSince(max(interval.start, sample.startDate))
@@ -291,15 +294,37 @@ final class HealthKitService: ObservableObject {
             let steps = values(.stepCount, .count())
             let cadence = sport == "run" && !steps.isEmpty && moving > 0
                 ? steps.reduce(0, +) * 60 / moving : mean(values(.cyclingCadence, bpm))
-            splits.append(WorkoutLap(
-                id: UUID(), activityId: activity.id, lapIndex: splits.count,
+            return WorkoutLap(
+                id: UUID(), activityId: activity.id, lapIndex: index,
                 elapsedTime: Int(interval.duration.rounded()), movingTime: Int(moving.rounded()),
                 distance: length, averageSpeed: moving > 0 ? length.map { $0 / moving } : nil,
                 averageCadence: cadence, averageWatts: mean(values(power, .watt())),
                 averageHeartrate: mean(heart), maxHeartrate: heart.max()
-            ))
+            )
         }
-        return (activity, splits)
+        let (splits, recorded) = SegmentSelection.buildLaps(
+            workout: workoutInterval, events: markers.map(\.dateInterval)
+        ) { metrics(for: $0, index: $1, sport: sport) }
+        let selection = SegmentSelection.select(
+            workout: workoutInterval, activities: activityIntervals,
+            segmentEvents: segmentEvents.map(\.dateInterval), laps: laps.isEmpty ? [] : recorded
+        )
+        let segments = selection.parts.enumerated().map { index, part in
+            var segmentSport = sport
+            if workout.workoutActivityType == .swimBikeRun, selection.source == .workoutActivities,
+               let leg = activities.first(where: { $0.startDate == part.interval.start }) {
+                segmentSport = Self.classify(leg.workoutConfiguration.activityType).1
+            }
+            let values = part.lap ?? metrics(for: part.interval, index: index, sport: segmentSport)
+            return RecordedSegment(
+                metrics: values, source: selection.source.rawValue,
+                startOffset: part.interval.start.timeIntervalSince(workout.startDate), label: part.label
+            )
+        }
+        let structure = await HealthKitStructure(workout: workout, source: selection.source)
+        return HealthKitUpload(
+            pWorkout: activity, pLaps: splits, pDelete: activity.isDeleted, pSegments: segments, pStructure: structure
+        )
     }
 
     private func route(predicate: NSPredicate) async throws -> String? {

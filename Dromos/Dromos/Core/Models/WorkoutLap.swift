@@ -1,7 +1,7 @@
 // WorkoutLap.swift
 import Foundation
 
-struct WorkoutLap: Codable, Identifiable, Sendable {
+nonisolated struct WorkoutLap: Codable, Identifiable, Sendable {
     let id: UUID
     let activityId: UUID
     let lapIndex: Int

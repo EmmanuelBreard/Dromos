@@ -2,7 +2,7 @@
 import Foundation
 
 /// The database UUID identifies a match. The HealthKit UUID identifies an upload across retries.
-struct WorkoutActivity: Codable, Identifiable, Sendable {
+nonisolated struct WorkoutActivity: Codable, Identifiable, Sendable {
     let id: UUID
     let userId: UUID
     let externalId: String
@@ -31,6 +31,15 @@ struct WorkoutActivity: Codable, Identifiable, Sendable {
     var isAppleWatch = false
     var isDeleted = false
     var isDuplicate = false
+    var updatedAt: Date?
+
+    // A replay can replace the intervals while keeping the same database UUID.
+    struct BreakdownKey: Equatable {
+        let id: UUID
+        let updatedAt: Date?
+    }
+
+    var breakdownKey: BreakdownKey { BreakdownKey(id: id, updatedAt: updatedAt) }
 
     // Postgres timestamp without time zone represents the day at the workout location.
     var localDay: Date? {

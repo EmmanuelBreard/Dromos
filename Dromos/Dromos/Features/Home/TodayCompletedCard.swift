@@ -14,10 +14,9 @@ import SwiftUI
 /// - The session's display name in title case.
 /// - `CoachFeedbackBlock` (handles all 3 states internally — filled / loading / missing).
 /// - `ActualMetricsView` — sport-specific horizontal metric row (duration, distance, pace/speed, HR, power).
-/// - Recorded splits for single-segment workouts when available.
+/// - Recorded segments when available, otherwise kilometer splits.
 /// - Optional `WorkoutRouteMapView` when the activity has a `summaryPolyline` (outdoor runs / rides).
-/// - Planned segments inline for structured workouts, or behind a disclosure for simple
-///   workouts without splits.
+/// - Optional planned workout disclosure.
 struct TodayCompletedCard: View {
     let session: PlanSession
     let activity: WorkoutActivity
@@ -29,12 +28,6 @@ struct TodayCompletedCard: View {
     let sequenceContext: (index: Int, total: Int)?
 
     @State private var showPlannedWorkout = false
-
-    /// Only use a completed fetch for the current activity, including an empty result.
-    @State private var loadedSplits: (activityID: UUID, splits: WorkoutSplits)?
-
-    /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
-    @StateObject private var repository = ActivityRepository()
 
     private let workoutLibrary = WorkoutLibraryService.shared
 
@@ -50,14 +43,6 @@ struct TodayCompletedCard: View {
     // MARK: - Body
 
     var body: some View {
-        let splits = loadedSplits?.activityID == activity.id ? loadedSplits?.splits : nil
-        let display = CompletedWorkoutDisplay.resolve(
-            structure: session.structure,
-            template: template,
-            lapCount: splits?.laps.count,
-            allowsSplits: session.sport.caseInsensitiveCompare("brick") != .orderedSame
-        )
-
         VStack(alignment: .leading, spacing: 16) {
             header
 
@@ -75,25 +60,13 @@ struct TodayCompletedCard: View {
                 isLoading: shouldExpectFeedback
             )
 
-            ActualMetricsView(activity: activity)
-
-            if display == .splits, let splits {
-                CompletedSegmentGraphView(
-                    splits: splits,
-                    vma: vma,
-                    ftp: ftp,
-                    css: css,
-                    maxHr: maxHr
-                )
-            }
+            CompletedActivityMetrics(activity: activity, vma: vma, ftp: ftp, css: css, maxHr: maxHr)
 
             if let polyline = activity.routePolyline, !polyline.isEmpty {
                 mapBlock(polyline: polyline)
             }
 
-            if display == .segments {
-                plannedSegments
-            } else if display == .plannedDisclosure {
+            if session.sport.lowercased() != "strength", session.structure != nil || template != nil {
                 disclosureButton
                 if showPlannedWorkout { plannedSegments }
             }
@@ -104,13 +77,6 @@ struct TodayCompletedCard: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(Color.cardSurface)
         )
-        // Re-fires whenever the matched activity changes (e.g. day swipe updates the card).
-        // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
-        .task(id: activity.id) {
-            let result = await repository.fetchLaps(activityId: activity.id)
-            guard !Task.isCancelled else { return }
-            loadedSplits = (activity.id, WorkoutSplits(laps: result, sport: session.sport))
-        }
     }
 
     @ViewBuilder

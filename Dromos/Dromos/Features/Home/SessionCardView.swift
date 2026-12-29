@@ -27,8 +27,6 @@ struct SessionCardView: View {
 
     /// Controls whether coach feedback text is fully expanded (default: collapsed to 2 lines).
     @State private var showFeedback = false
-    @State private var loadedSplits: (activityID: UUID, splits: WorkoutSplits)?
-    @StateObject private var repository = ActivityRepository()
 
     /// Shared workout library service for segment operations
     private let workoutLibrary = WorkoutLibraryService.shared
@@ -108,25 +106,10 @@ struct SessionCardView: View {
             }
             
             if case .completed(let activity) = completionStatus {
-                let splits = loadedSplits?.activityID == activity.id ? loadedSplits?.splits : nil
-                let display = CompletedWorkoutDisplay.resolve(
-                    structure: session.structure, template: template, lapCount: splits?.laps.count
-                )
-
                 Divider()
 
                 // Actual metrics always visible for completed sessions
-                ActualMetricsView(activity: activity)
-                    .task(id: activity.id) {
-                        let result = await repository.fetchLaps(activityId: activity.id)
-                        guard !Task.isCancelled else { return }
-                        loadedSplits = (activity.id, WorkoutSplits(laps: result, sport: session.sport))
-                    }
-
-                if display == .splits, let splits {
-                    CompletedSegmentGraphView(splits: splits, vma: vma,
-                                              ftp: ftp, css: css, maxHr: maxHr)
-                }
+                CompletedActivityMetrics(activity: activity, vma: vma, ftp: ftp, css: css, maxHr: maxHr)
 
                 // GPS map when a non-empty encoded polyline is available
                 if let polyline = activity.routePolyline, !polyline.isEmpty {
@@ -163,21 +146,12 @@ struct SessionCardView: View {
                     }
                 }
 
-                switch display {
-                case .loading:
-                    EmptyView()
-                case .segments:
-                    plannedWorkoutContent
-                case .splits:
-                    if template != nil, let notes = session.notes, !notes.isEmpty {
-                        plannedWorkoutButton
-                        if showPlannedWorkout { coachingNotes(notes) }
-                    }
-                case .plannedDisclosure:
-                    if template != nil {
-                        plannedWorkoutButton
-                        if showPlannedWorkout { plannedWorkoutContent }
-                    }
+                let hasSteps = session.sport.lowercased() != "strength"
+                    && (session.structure != nil || template != nil)
+                    && workoutLibrary.shouldShowWorkoutSteps(for: session)
+                if hasSteps || session.notes?.isEmpty == false {
+                    plannedWorkoutButton
+                    if showPlannedWorkout { plannedWorkoutContent }
                 }
 
             } else {
@@ -212,7 +186,7 @@ struct SessionCardView: View {
             HStack {
                 Image(systemName: "doc.on.clipboard")
                     .font(.caption)
-                Text("Planned workout")
+                Text("View planned workout")
                     .font(.subheadline)
                 Spacer()
                 Image(systemName: "chevron.right")

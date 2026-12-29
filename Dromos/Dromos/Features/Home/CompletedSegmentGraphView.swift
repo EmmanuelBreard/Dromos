@@ -1,27 +1,33 @@
-//
-//  CompletedSegmentGraphView.swift
-//  Dromos
-//
-//  HealthKit-driven horizontal bar chart for completed-session cards (DRO-223 Phase 4).
-//  One bar per displayed split; width encodes lap distance share; height encodes sport-normalized
-//  intensity from `LapIntensityCalculator`. Drag-and-hold tooltip surfaces per-lap detail.
-//
-//  Intentional divergences from `WorkoutGraphView`:
-//  - X-axis = distance (not duration)
-//  - Bars filtered to non-zero distance only
-//  - Selected-state visual: dim siblings to 45% + 1.5pt outline on selected bar
-//  - All-nil intensities (equal-value double-fallback per DRO-223 spec):
-//    render every bar at 100% height with green/easy color via `Color.intensity(for: nil)`
-//
-
+// CompletedSegmentGraphView.swift
 import SwiftUI
 
-// MARK: - CompletedSegmentGraphView
+/// Shared by matched and unscheduled cards on Today and Calendar.
+struct CompletedActivityMetrics: View {
+    let activity: WorkoutActivity
+    let vma: Double?
+    let ftp: Int?
+    let css: Int?
+    let maxHr: Int?
 
-/// HealthKit-driven horizontal bar chart shown on completed-session cards.
-///
-/// One bar per displayed split; width by lap distance share; height by sport-normalized
-/// intensity from `LapIntensityCalculator`. Drag-and-hold tooltip shows per-lap detail.
+    @StateObject private var repository = ActivityRepository()
+    @State private var loaded: (key: WorkoutActivity.BreakdownKey, splits: WorkoutSplits?)?
+
+    var body: some View {
+        ActualMetricsView(activity: activity)
+            .task(id: activity.breakdownKey) {
+                let splits = await repository.fetchSplits(for: activity)
+                guard !Task.isCancelled else { return }
+                loaded = (activity.breakdownKey, splits)
+            }
+
+        if let loaded, loaded.key == activity.breakdownKey, let splits = loaded.splits {
+            CompletedSegmentGraphView(splits: splits, vma: vma, ftp: ftp, css: css, maxHr: maxHr)
+        }
+    }
+}
+
+/// Completed-session chart. Recorded segments use elapsed time, ordinary splits use distance.
+/// Height and color use the same sport-normalized intensity for both.
 struct CompletedSegmentGraphView: View {
 
     // MARK: Inputs
@@ -59,7 +65,11 @@ struct CompletedSegmentGraphView: View {
     var body: some View {
         let validLaps = splits.laps
         if validLaps.count >= 2 {
+            chart(for: validLaps)
+        }
+    }
 
+    private func chart(for validLaps: [WorkoutLap]) -> some View {
         // Compute intensities exactly once for this render pass.
         let intensities = LapIntensityCalculator.intensities(
             for: validLaps,
@@ -74,26 +84,18 @@ struct CompletedSegmentGraphView: View {
         // no basis to differentiate effort. In that case every bar renders at 100% / green.
         let isAllNil = intensities.allSatisfy { $0 == nil }
 
-        // Total distance across valid laps — denominator for width fractions.
-        let totalDistance = validLaps.reduce(0.0) { $0 + ($1.distance ?? 0) }
-
-        VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
 
             // Graph area
             GeometryReader { geometry in
-                // Subtract HStack spacing from usable width for accurate bar fractions.
-                let totalSpacing = CGFloat(max(0, validLaps.count - 1)) * 2
-                let usableWidth = max(0, geometry.size.width - totalSpacing)
+                let spacing = min(2, geometry.size.width / CGFloat(validLaps.count) / 4)
+                let usableWidth = max(0, geometry.size.width - CGFloat(validLaps.count - 1) * spacing)
+                let widths = splits.barWidths(availableWidth: usableWidth)
+                let centers = barCenters(widths: widths, spacing: spacing)
 
-                // Precompute bar center x-positions in O(n) via a single forward scan.
-                // X-axis is distance-based (divergence from WorkoutGraphView which uses duration).
-                // The for-loop lives in a helper to avoid a @ViewBuilder control-flow conflict.
-                let barCenterXs: [CGFloat] = barCenters(for: validLaps, totalDistance: totalDistance, usableWidth: usableWidth)
-
-                HStack(spacing: 2) {
-                    ForEach(Array(validLaps.enumerated()), id: \.element.id) { idx, lap in
-                        let distanceFrac = (lap.distance ?? 0) / totalDistance
-                        let barWidth = max(distanceFrac * usableWidth, 2)
+                HStack(spacing: spacing) {
+                    ForEach(Array(validLaps.enumerated()), id: \.element.id) { idx, _ in
+                        let barWidth = widths[idx]
 
                         // Equal-value double-fallback: when all intensities are nil,
                         // override to nil (→ green) and full height.
@@ -120,17 +122,17 @@ struct CompletedSegmentGraphView: View {
                     }
                 }
                 .frame(height: graphHeight)
-                // Drag gesture — mirrors WorkoutGraphView.swift pattern (lines 77-110).
-                // Nearest-bar lookup uses precomputed barCenterXs (no O(n) in handler).
+                .contentShape(Rectangle())
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             let x = value.location.x
-                            if let index = barCenterXs.indices.min(by: {
-                                abs(barCenterXs[$0] - x) < abs(barCenterXs[$1] - x)
-                            }) {
+                            // A short recovery beside a long effort must only select its own bar.
+                            if let index = centers.indices.first(where: {
+                                x <= centers[$0] + (widths[$0] + spacing) / 2
+                            }) ?? centers.indices.last {
                                 withAnimation(.easeInOut(duration: 0.1)) {
-                                    tooltipXOffset = barCenterXs[index]
+                                    tooltipXOffset = centers[index]
                                     selectedLapIndex = index
                                 }
                             }
@@ -154,11 +156,7 @@ struct CompletedSegmentGraphView: View {
             // `.overlay(alignment: .topLeading)` so `.position(x:y:)` is relative to this view.
             .overlay(alignment: .topLeading) {
                 if let index = selectedLapIndex, index < validLaps.count {
-                    lapTooltipView(
-                        for: validLaps[index],
-                        lapNumber: index + 1,
-                        intensity: isAllNil ? nil : intensities[index]
-                    )
+                    lapTooltipView(for: validLaps[index], index: index)
                     .fixedSize()
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -176,34 +174,17 @@ struct CompletedSegmentGraphView: View {
                 tooltipXOffset = 0
             }
 
-            // X-axis distance labels: 0%, 25%, 50%, 75%, 100% of total distance.
-            // Uses formatDistance (km) per spec — not compact.
-            distanceAxisView(totalDistance: totalDistance)
+            axisView(total: splits.axisValues.reduce(0, +))
         }
-        } // end if validLaps.count >= 2
     }
 
     // MARK: - Tooltip
 
-    /// Floating tooltip bubble showing per-lap detail.
-    ///
-    /// Layout (top to bottom):
-    /// - "KM N" or "LAP N" — uppercase caption, secondary color
-    /// - Primary metric (sport-specific, large semibold tabular)
-    /// - Duration · distance compact
-    /// - Avg HR (omitted if nil)
-    private func lapTooltipView(
-        for lap: WorkoutLap,
-        lapNumber: Int,
-        intensity: Int?
-    ) -> some View {
-        let duration = splits.usesKilometers
-            ? PaceMath.formatTime(Double(lap.elapsedTime))
-            : ActivityFormatters.formatDuration(seconds: lap.elapsedTime)
+    private func lapTooltipView(for lap: WorkoutLap, index: Int) -> some View {
+        let duration = PaceMath.formatTime(Double(lap.elapsedTime))
+        let distance = lap.distance.map { ActivityFormatters.formatDistanceCompact(meters: $0) } ?? "—"
         return VStack(alignment: .leading, spacing: 3) {
-
-            // Line 1: lap label
-            Text(splits.usesKilometers ? "KM \(lapNumber)" : "LAP \(lapNumber)")
+            Text(splits.title(at: index))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -218,7 +199,7 @@ struct CompletedSegmentGraphView: View {
             }
 
             // Line 3: duration · distance
-            Text("\(duration) · \(ActivityFormatters.formatDistanceCompact(meters: lap.distance ?? 0))")
+            Text("\(duration) · \(distance)")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -277,16 +258,13 @@ struct CompletedSegmentGraphView: View {
 
     // MARK: - X-Axis
 
-    /// Renders 5 distance labels along the axis: 0%, 25%, 50%, 75%, 100% of total distance.
-    /// Uses `formatDistance(meters:)` (km, not compact) per spec.
-    ///
-    /// First label is leading-anchored, last is trailing-anchored, middles are centered —
-    /// keeps the edge labels (e.g. "11.2 km") fully inside the card instead of half-spilling
-    /// past the chart bounds. Implementation trick: zero-width frame with directional alignment
-    /// lets the text overflow inward only.
-    private func distanceAxisView(totalDistance: Double) -> some View {
+    private func axisView(total: Double) -> some View {
         let fractions: [Double] = [0.0, 0.25, 0.50, 0.75, 1.0]
-        let labels: [String] = fractions.map { ActivityFormatters.formatDistance(meters: totalDistance * $0) }
+        let labels = fractions.map {
+            splits.usesRecordedSegments
+                ? PaceMath.formatTime(total * $0)
+                : ActivityFormatters.formatDistance(meters: total * $0)
+        }
         return GeometryReader { geo in
             ForEach(labels.indices, id: \.self) { i in
                 let alignment: Alignment = (i == 0) ? .topLeading
@@ -303,27 +281,17 @@ struct CompletedSegmentGraphView: View {
         .frame(height: axisHeight)
     }
 
-    /// Fixed height for the distance-axis label row.
+    /// Fixed height for the axis label row.
     private let axisHeight: CGFloat = 20
 
     // MARK: - Bar Center Helper
 
-    /// Computes bar center x-positions in O(n) via a single forward scan.
-    ///
-    /// Extracted from the GeometryReader closure so the imperative for-loop doesn't
-    /// conflict with the surrounding @ViewBuilder result builder.
-    private func barCenters(for laps: [WorkoutLap], totalDistance: Double, usableWidth: CGFloat) -> [CGFloat] {
-        let barWidths: [CGFloat] = laps.map { lap in
-            max(CGFloat((lap.distance ?? 0) / totalDistance) * usableWidth, 2)
-        }
-        var centers: [CGFloat] = []
+    private func barCenters(widths: [CGFloat], spacing: CGFloat) -> [CGFloat] {
         var cursor: CGFloat = 0
-        for (i, w) in barWidths.enumerated() {
-            centers.append(cursor + w / 2)
-            cursor += w
-            if i < barWidths.count - 1 { cursor += 2 } // inter-bar spacing
+        return widths.map { width in
+            defer { cursor += width + spacing }
+            return cursor + width / 2
         }
-        return centers
     }
 
     // MARK: - Height Bucket Helper
@@ -460,8 +428,13 @@ struct CompletedSegmentGraphView: View {
             maxHeartrate: d.hr + 8
         )
     }
+    var offset: TimeInterval = 0
+    let segments = laps.map { lap in
+        defer { offset += Double(lap.elapsedTime) }
+        return RecordedSegment(metrics: lap, source: "segment_events", startOffset: offset, label: nil)
+    }
     return CompletedSegmentGraphView(
-        splits: WorkoutSplits(laps: laps, sport: "swim"),
+        splits: WorkoutSplits(segments: segments, sport: "swim"),
         vma: nil, ftp: nil, css: cssSeconds, maxHr: nil
     )
     .padding()

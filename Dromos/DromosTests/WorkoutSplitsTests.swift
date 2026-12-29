@@ -4,6 +4,53 @@ import XCTest
 
 final class WorkoutSplitsTests: XCTestCase {
     @MainActor
+    func testRecordedIntervalsBypassKilometersAndUseElapsedTimeIncludingStandingRecovery() {
+        let laps = makeLaps([2100, 0, 400], elapsed: [180, 90, 90])
+        let segments = laps.enumerated().map { index, lap in
+            RecordedSegment(metrics: lap, source: "workout_activities", startOffset: [0, 180, 270][index],
+                            label: index == 1 ? "Gap" : nil)
+        }
+        for sport in ["run", "bike"] {
+            let splits = WorkoutSplits(segments: segments, sport: sport)
+            XCTAssertTrue(splits.usesRecordedSegments)
+            XCTAssertFalse(splits.usesKilometers)
+            XCTAssertEqual(splits.laps.map(\.id), laps.map(\.id))
+            XCTAssertEqual(splits.laps.map(\.distance), [2100, 0, 400])
+            XCTAssertEqual(splits.title(at: 0), "SEGMENT 1")
+            XCTAssertEqual(splits.title(at: 1), "SEGMENT 2 · Gap")
+            XCTAssertEqual(splits.barWidths(availableWidth: 200), [100, 50, 50])
+        }
+    }
+
+    @MainActor
+    func testMissingDistancesAndShortSegmentsStillHavePositiveWidths() {
+        let id = UUID()
+        let segments = [1200, 1, 0].enumerated().map { index, seconds in
+            let lap = WorkoutLap(
+                id: UUID(), activityId: id, lapIndex: index, elapsedTime: seconds, movingTime: 0,
+                distance: nil, averageSpeed: nil, averageCadence: nil, averageWatts: nil,
+                averageHeartrate: nil, maxHeartrate: nil
+            )
+            return RecordedSegment(metrics: lap, source: "segment_events", startOffset: Double(index * 1200), label: nil)
+        }
+        let splits = WorkoutSplits(segments: segments, sport: "run")
+        XCTAssertEqual(splits.laps.count, 3)
+        let widths = splits.barWidths(availableWidth: 300)
+        XCTAssertTrue(widths.allSatisfy { $0 > 0 })
+        XCTAssertEqual(widths.reduce(0, +), 300, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testSingleRecordedSegmentFallsBackToKilometers() throws {
+        let laps = makeLaps([2500], elapsed: [750])
+        let one = RecordedSegment(metrics: laps[0], source: "segment_events", startOffset: 0, label: nil)
+        let splits = try XCTUnwrap(CompletedWorkoutDisplay.resolve(laps: laps, segments: [one], sport: "run"))
+        XCTAssertFalse(splits.usesRecordedSegments)
+        XCTAssertEqual(splits.laps.count, 3)
+        XCTAssertEqual(splits.title(at: 0), "KM 1")
+    }
+
+    @MainActor
     func testDecember27Run() {
         let laps = makeLaps(
             [1000, 609, 391, 1219, 781, 828, 172, 1437, 563, 1047, 953, 656, 344, 1057, 0],
@@ -60,10 +107,6 @@ final class WorkoutSplitsTests: XCTestCase {
         let splits = WorkoutSplits(laps: laps, sport: "run").laps
         XCTAssertEqual(splits.compactMap(\.distance), [1000])
         XCTAssertEqual(splits.map(\.elapsedTime), [295])
-        XCTAssertEqual(
-            CompletedWorkoutDisplay.resolve(structure: nil, template: nil, lapCount: splits.count),
-            .plannedDisclosure
-        )
     }
 
     @MainActor
@@ -80,10 +123,6 @@ final class WorkoutSplitsTests: XCTestCase {
         let splits = WorkoutSplits(laps: laps, sport: "run").laps
         XCTAssertEqual(splits.compactMap(\.distance), [1000, 1000, 500])
         XCTAssertEqual(splits.map(\.elapsedTime), [300, 300, 150])
-        XCTAssertEqual(
-            CompletedWorkoutDisplay.resolve(structure: nil, template: nil, lapCount: splits.count),
-            .splits
-        )
     }
 
     @MainActor
@@ -113,16 +152,6 @@ final class WorkoutSplitsTests: XCTestCase {
         XCTAssertEqual(first.averageWatts, 150)
         XCTAssertEqual(first.averageCadence, 80)
         XCTAssertEqual(try XCTUnwrap(first.averageSpeed), 1000.0 / 90, accuracy: 1e-9)
-    }
-
-    @MainActor
-    func testSwimAndOtherSportsKeepRecordedLaps() {
-        let laps = makeLaps([100, 100, 100], elapsed: [90, 85, 95])
-        for sport in ["swim", "other", nil] {
-            let splits = WorkoutSplits(laps: laps, sport: sport)
-            XCTAssertFalse(splits.usesKilometers)
-            XCTAssertEqual(splits.laps.map(\.id), laps.map(\.id))
-        }
     }
 
     @MainActor

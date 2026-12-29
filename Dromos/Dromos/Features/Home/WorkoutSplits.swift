@@ -1,25 +1,53 @@
 import Foundation
 
-/// The bars to count and render for one activity, in the repository's lap order.
+/// The bars to count and render for one activity, in the repository's recorded order.
 struct WorkoutSplits {
     let sport: String?
-    let usesKilometers: Bool
     let laps: [WorkoutLap]
+    private let segmentLabels: [String?]
+    var usesRecordedSegments: Bool { !segmentLabels.isEmpty }
+    var usesKilometers: Bool { !usesRecordedSegments }
+
+    init(segments: [RecordedSegment], sport: String?) {
+        self.sport = sport
+        // A standing recovery may have no distance samples at all.
+        segmentLabels = segments.map(\.label)
+        laps = segments.map(\.metrics)
+    }
 
     init(laps: [WorkoutLap], sport: String?) {
         self.sport = sport
-        let visible = laps.filter {
+        segmentLabels = []
+        self.laps = Self.kilometerSplits(laps.filter {
             guard let distance = $0.distance else { return false }
-            return distance.isFinite && distance > 0
+            return distance.isFinite && distance > 0 && $0.elapsedTime > 0
+        })
+    }
+
+    func title(at index: Int) -> String {
+        if usesRecordedSegments {
+            let label = segmentLabels[index].map { " · \($0)" } ?? ""
+            return "SEGMENT \(index + 1)\(label)"
         }
-        switch sport?.lowercased() {
-        case "run", "bike":
-            usesKilometers = true
-            self.laps = Self.kilometerSplits(visible.filter { $0.elapsedTime > 0 })
-        default:
-            usesKilometers = false
-            self.laps = visible
+        return "KM \(index + 1)"
+    }
+
+    /// Use one time scale for all performed intervals, including standing recoveries.
+    /// Use distance for kilometer splits.
+    var axisValues: [Double] {
+        laps.map { usesRecordedSegments ? Double($0.elapsedTime) : ($0.distance ?? 0) }
+    }
+
+    func barWidths(availableWidth: CGFloat) -> [CGFloat] {
+        let weights = axisValues
+        let total = weights.reduce(0, +)
+        let widths = weights.map { weight in
+            let share = total > 0 ? weight / total : 1 / Double(weights.count)
+            return max(CGFloat(share) * availableWidth, usesRecordedSegments ? 4 : 2)
         }
+        // Fit any short bars that hit the visibility floor back inside the graph.
+        let scale = availableWidth / max(widths.reduce(0, +), 1)
+        return widths.map { $0 * scale }
     }
 
     private static func kilometerSplits(_ laps: [WorkoutLap]) -> [WorkoutLap] {

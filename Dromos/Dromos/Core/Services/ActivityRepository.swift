@@ -10,14 +10,7 @@ final class ActivityRepository: ObservableObject {
     @Published private(set) var feedbackMessage: String?
     private let client = SupabaseClientProvider.client
 
-    private nonisolated struct Upload: Encodable, Sendable {
-        let pWorkout: WorkoutActivity
-        let pLaps: [WorkoutLap]
-        let pDelete: Bool
-    }
-
-    func upload(_ workout: WorkoutActivity, laps: [WorkoutLap]) async throws {
-        let params = Upload(pWorkout: workout, pLaps: laps, pDelete: workout.isDeleted)
+    func upload(_ params: HealthKitUpload) async throws {
         try await client.rpc("sync_health_workout", params: params).execute()
     }
 
@@ -59,6 +52,24 @@ final class ActivityRepository: ObservableObject {
             errorMessage = "Unable to load splits."
             return []
         }
+    }
+
+    func fetchSegments(activityId: UUID) async -> [RecordedSegment] {
+        do {
+            return try await client.from("activity_segments").select()
+                .eq("activity_id", value: activityId.uuidString)
+                .order("segment_index").execute().value
+        } catch {
+            errorMessage = "Unable to load segments."
+            return []
+        }
+    }
+
+    func fetchSplits(for activity: WorkoutActivity) async -> WorkoutSplits? {
+        // Publish one completed result, even if the lap request finishes first.
+        async let laps = fetchLaps(activityId: activity.id)
+        async let segments = fetchSegments(activityId: activity.id)
+        return await CompletedWorkoutDisplay.resolve(laps: laps, segments: segments, sport: activity.normalizedSport)
     }
 
     func generateSessionFeedback(sessionId: UUID, activityId: UUID) async throws {
