@@ -14,12 +14,10 @@ import SwiftUI
 /// - The session's display name in title case.
 /// - `CoachFeedbackBlock` (handles all 3 states internally — filled / loading / missing).
 /// - `ActualMetricsView` — sport-specific horizontal metric row (duration, distance, pace/speed, HR, power).
+/// - Recorded splits for single-segment workouts when available.
 /// - Optional `WorkoutRouteMapView` when the activity has a `summaryPolyline` (outdoor runs / rides).
-/// - A bottom disclosure button revealing the original planned workout (`WorkoutShape`
-///   + `WorkoutStepList`) without the rationale paragraph.
-///
-/// The disclosure is the only interactive element on the card. The card itself is **not**
-/// tappable — same rule as `TodayPlannedCard`.
+/// - Planned segments inline for structured workouts, or behind a disclosure for simple
+///   workouts without splits.
 struct TodayCompletedCard: View {
     let session: PlanSession
     let activity: WorkoutActivity
@@ -32,9 +30,8 @@ struct TodayCompletedCard: View {
 
     @State private var showPlannedWorkout = false
 
-    /// HealthKit lap data for the completed activity, fetched asynchronously via `.task(id: activity.id)`.
-    /// Empty until the fetch resolves; empty on error (ActivityRepository swallows errors defensively).
-    @State private var laps: [WorkoutLap] = []
+    /// Only use a completed fetch for the current activity, including an empty result.
+    @State private var loadedLaps: (activityID: UUID, laps: [WorkoutLap])?
 
     /// Owned by this view — `fetchLaps` is a stateless read query; no shared ownership needed.
     @StateObject private var repository = ActivityRepository()
@@ -42,28 +39,6 @@ struct TodayCompletedCard: View {
     private let workoutLibrary = WorkoutLibraryService.shared
 
     // MARK: - Derived data
-
-    private var segments: [FlatSegment] {
-        workoutLibrary.flattenedSegments(
-            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
-        )
-    }
-
-    private var steps: [StepSummary] {
-        workoutLibrary.stepSummaries(
-            for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
-        )
-    }
-
-    /// Whether to render the segment graph between `ActualMetricsView` and the optional map.
-    ///
-    /// Hidden when:
-    /// - Fewer than 2 laps (no laps fetched yet, error, or single-lap activity).
-    /// - Brick sessions — V1 intentionally skips multi-sport activities (DRO-223 spec).
-    private var shouldShowSegmentGraph: Bool {
-        guard laps.count >= 2 else { return false }
-        return session.sport.caseInsensitiveCompare("brick") != .orderedSame
-    }
 
     /// Heuristic that tells `CoachFeedbackBlock` whether to render the silent skeleton.
     /// True iff: feedback is still nil AND the matcher has linked this activity to the
@@ -75,6 +50,14 @@ struct TodayCompletedCard: View {
     // MARK: - Body
 
     var body: some View {
+        let laps = loadedLaps?.activityID == activity.id ? loadedLaps?.laps : nil
+        let display = CompletedWorkoutDisplay.resolve(
+            structure: session.structure,
+            template: template,
+            lapCount: laps?.count,
+            allowsSplits: session.sport.caseInsensitiveCompare("brick") != .orderedSame
+        )
+
         VStack(alignment: .leading, spacing: 16) {
             header
 
@@ -94,9 +77,7 @@ struct TodayCompletedCard: View {
 
             ActualMetricsView(activity: activity)
 
-            // Segment graph — rendered only when laps are available and sport is not brick.
-            // Laps are fetched asynchronously; the view is simply absent while the array is empty.
-            if shouldShowSegmentGraph {
+            if display == .splits, let laps {
                 CompletedSegmentGraphView(
                     laps: laps,
                     sport: session.sport,
@@ -111,22 +92,11 @@ struct TodayCompletedCard: View {
                 mapBlock(polyline: polyline)
             }
 
-            disclosureButton
-
-            // TODO: WorkoutLibraryService.flattenedSegments/stepSummaries are not memoized.
-            // For ≤30-segment workouts this is sub-ms; revisit if profiling shows render cost on disclosure toggle.
-            if showPlannedWorkout {
-                // Strength sessions: no graph or step list when planned workout is disclosed (DRO-297).
-                // Mirrors the planned-state convention in TodayPlannedCard.
-                if session.sport.lowercased() != "strength" {
-                    if !segments.isEmpty {
-                        WorkoutShape(segments: segments)
-                    }
-                    if !steps.isEmpty {
-                        Divider()
-                        WorkoutStepList(steps: steps)
-                    }
-                }
+            if display == .segments {
+                plannedSegments
+            } else if display == .plannedDisclosure {
+                disclosureButton
+                if showPlannedWorkout { plannedSegments }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -138,7 +108,28 @@ struct TodayCompletedCard: View {
         // Re-fires whenever the matched activity changes (e.g. day swipe updates the card).
         // fetchLaps returns [] on error — no error UI needed at this layer per DRO-275 spec.
         .task(id: activity.id) {
-            laps = await repository.fetchLaps(activityId: activity.id)
+            let result = await repository.fetchLaps(activityId: activity.id)
+            if !Task.isCancelled { loadedLaps = (activity.id, result) }
+        }
+    }
+
+    @ViewBuilder
+    private var plannedSegments: some View {
+        // Strength sessions have no graph or step list (DRO-297).
+        if session.sport.lowercased() != "strength" {
+            let segments = workoutLibrary.flattenedSegments(
+                for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+            )
+            if !segments.isEmpty {
+                WorkoutShape(segments: segments)
+            }
+            let steps = workoutLibrary.stepSummaries(
+                for: session, ftp: ftp, vma: vma, css: css, maxHr: maxHr
+            )
+            if !steps.isEmpty {
+                Divider()
+                WorkoutStepList(steps: steps)
+            }
         }
     }
 

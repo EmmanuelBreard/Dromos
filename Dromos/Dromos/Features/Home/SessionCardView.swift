@@ -27,7 +27,7 @@ struct SessionCardView: View {
 
     /// Controls whether coach feedback text is fully expanded (default: collapsed to 2 lines).
     @State private var showFeedback = false
-    @State private var laps: [WorkoutLap] = []
+    @State private var loadedLaps: (activityID: UUID, laps: [WorkoutLap])?
     @StateObject private var repository = ActivityRepository()
 
     /// Shared workout library service for segment operations
@@ -108,19 +108,21 @@ struct SessionCardView: View {
             }
             
             if case .completed(let activity) = completionStatus {
-                // COMPLETED LAYOUT: actual HealthKit data is primary content, planned workout is collapsible.
+                let laps = loadedLaps?.activityID == activity.id ? loadedLaps?.laps : nil
+                let display = CompletedWorkoutDisplay.resolve(
+                    structure: session.structure, template: template, lapCount: laps?.count
+                )
 
                 Divider()
 
                 // Actual metrics always visible for completed sessions
                 ActualMetricsView(activity: activity)
                     .task(id: activity.id) {
-                        laps = []
                         let result = await repository.fetchLaps(activityId: activity.id)
-                        if !Task.isCancelled { laps = result }
+                        if !Task.isCancelled { loadedLaps = (activity.id, result) }
                     }
 
-                if laps.count >= 2 {
+                if display == .splits, let laps {
                     CompletedSegmentGraphView(laps: laps, sport: session.sport, vma: vma,
                                               ftp: ftp, css: css, maxHr: maxHr)
                 }
@@ -160,29 +162,20 @@ struct SessionCardView: View {
                     }
                 }
 
-                // "Planned workout" disclosure — only when a template exists
-                if template != nil {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            showPlannedWorkout.toggle()
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: "doc.on.clipboard")
-                                .font(.caption)
-                            Text("Planned workout")
-                                .font(.subheadline)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .rotationEffect(.degrees(showPlannedWorkout ? 90 : 0))
-                        }
-                        .foregroundColor(.secondary)
+                switch display {
+                case .loading:
+                    EmptyView()
+                case .segments:
+                    plannedWorkoutContent
+                case .splits:
+                    if template != nil, let notes = session.notes, !notes.isEmpty {
+                        plannedWorkoutButton
+                        if showPlannedWorkout { coachingNotes(notes) }
                     }
-                    .buttonStyle(.plain)
-
-                    if showPlannedWorkout {
-                        plannedWorkoutContent
+                case .plannedDisclosure:
+                    if template != nil {
+                        plannedWorkoutButton
+                        if showPlannedWorkout { plannedWorkoutContent }
                     }
                 }
 
@@ -209,20 +202,39 @@ struct SessionCardView: View {
 
     // MARK: - Planned Workout Content
 
-    /// Shared planned workout rendering used by both the completed-card disclosure and
-    /// the always-visible planned/missed layout. Contains coaching notes, workout steps,
-    /// intensity graph, and swim distance (swim-only, simple sessions).
-    ///
-    /// Strength sessions show notes only — no graph, no step list (DRO-297).
+    private var plannedWorkoutButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showPlannedWorkout.toggle()
+            }
+        } label: {
+            HStack {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.caption)
+                Text("Planned workout")
+                    .font(.subheadline)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .rotationEffect(.degrees(showPlannedWorkout ? 90 : 0))
+            }
+            .foregroundColor(.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func coachingNotes(_ notes: String) -> some View {
+        Text(notes)
+            .font(.subheadline)
+            .foregroundColor(.secondary)
+            .padding(.bottom, 4)
+    }
+
+    /// Full planned content shared by completed, planned and missed sessions.
     @ViewBuilder
     private var plannedWorkoutContent: some View {
-        // Coaching notes from plan (displayed above workout steps when present).
-        // These come from plan_sessions.notes and carry pre-session coaching guidance.
         if let notes = session.notes, !notes.isEmpty {
-            Text(notes)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .padding(.bottom, 4)
+            coachingNotes(notes)
         }
 
         // Strength sessions: notes are the only content — no graph, no steps (DRO-297).
