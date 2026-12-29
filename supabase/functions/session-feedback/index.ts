@@ -6,7 +6,15 @@ import {
   rateLimit,
   serve,
 } from "../_shared/coach-api.ts";
-import { laps as activityLaps, workouts } from "../_shared/workouts.ts";
+import {
+  formatDuration,
+  formatPace,
+  formatRecordedSegments,
+  hasRecordedSegments,
+  laps as activityLaps,
+  segments as activitySegments,
+  workouts,
+} from "../_shared/workouts.ts";
 import { sessionDate } from "../_shared/plan-validation.ts";
 import promptTemplate from "./prompts/session-feedback-v0-prompt.ts";
 
@@ -111,48 +119,6 @@ const dayOffsets: Record<string, number> = {
 };
 
 /**
- * Format sport-specific pace from average_speed (m/s).
- * - Run: min:sec/km
- * - Bike: km/h
- * - Swim: min:sec/100m
- */
-function formatPace(sport: string, avgSpeedMs: number | null): string {
-  if (avgSpeedMs == null || avgSpeedMs <= 0) return "N/A";
-
-  switch (sport) {
-    case "run": {
-      // m/s → sec/km → min:sec/km
-      const secPerKm = 1000 / avgSpeedMs;
-      let min = Math.floor(secPerKm / 60);
-      let sec = Math.round(secPerKm % 60);
-      if (sec === 60) {
-        sec = 0;
-        min += 1;
-      }
-      return `${min}:${String(sec).padStart(2, "0")}/km`;
-    }
-    case "bike": {
-      // m/s → km/h
-      const kmh = avgSpeedMs * 3.6;
-      return `${kmh.toFixed(1)} km/h`;
-    }
-    case "swim": {
-      // m/s → sec/100m → min:sec/100m
-      const secPer100m = 100 / avgSpeedMs;
-      let min = Math.floor(secPer100m / 60);
-      let sec = Math.round(secPer100m % 60);
-      if (sec === 60) {
-        sec = 0;
-        min += 1;
-      }
-      return `${min}:${String(sec).padStart(2, "0")}/100m`;
-    }
-    default:
-      return "N/A";
-  }
-}
-
-/**
  * Format lap data for the prompt.
  * Each lap line includes duration, HR (if available), sport-specific metric, and distance.
  * Rest is inferred from elapsed_time vs moving_time difference per lap.
@@ -161,16 +127,7 @@ function formatLaps(laps: LapRow[], sport: string): string {
   if (!laps || laps.length === 0) return "No lap data available.";
 
   return laps.map((lap) => {
-    const parts: string[] = [];
-
-    // Duration: format moving_time as M:SS
-    let durMin = Math.floor(lap.moving_time / 60);
-    let durSec = Math.round(lap.moving_time % 60);
-    if (durSec === 60) {
-      durSec = 0;
-      durMin += 1;
-    }
-    parts.push(`${durMin}:${String(durSec).padStart(2, "0")}`);
+    const parts = [formatDuration(lap.moving_time)];
 
     // HR: avg bpm if available
     if (lap.average_heartrate != null) {
@@ -444,36 +401,34 @@ serve(async (req, { db, userId }) => {
   }
   const blocked = await rateLimit(db, userId, "feedback");
   if (blocked) return blocked;
-  const [profileResult, weekSessionsResult, lapsResult, workoutLibrary] = await Promise.all([
+  const [profileResult, weekResult, lapsResult, segmentsResult, workoutLibrary] = await Promise.all([
     db.from("users").select(
       "timezone,race_objective,race_date,experience_years,vma,css_seconds_per100m,ftp",
     ).eq("id", userId).single(),
     db.from("plan_sessions").select("id,day,sport,type,duration_minutes,matched_workout_id,order_in_day")
       .eq("week_id", session.week_id),
     activityLaps(db, [activityId]),
+    activitySegments(db, [activityId]),
     fetchWorkoutLibrary(),
   ]);
   const profile = profileResult.data as UserProfileRow | null;
-  const weekSessions = weekSessionsResult.data ?? [];
-  const laps = lapsResult.data ?? [];
+  const weekSessions = weekResult.data ?? [];
+  if (segmentsResult.error) throw segmentsResult.error;
+  const useSegments = hasRecordedSegments(segmentsResult.data);
+  if (!useSegments && lapsResult.error) throw lapsResult.error;
+  const splits = useSegments
+    ? formatRecordedSegments(segmentsResult.data, session.sport, { vma: profile?.vma })
+    : formatLaps(lapsResult.data ?? [], session.sport);
   // Look up planned workout template (if assigned)
   const template = session.template_id ? workoutLibrary.get(session.template_id) ?? null : null;
   const plannedWorkout = template ? formatPlannedWorkout(template, session.sport, profile) : "";
 
-  // 9. Build the rendered prompt
+  // Build the rendered prompt
   const today = new Date(localDate(profile?.timezone));
 
-  // Format CSS for the prompt
-  let cssFormatted = "N/A";
-  if (profile?.css_seconds_per100m != null) {
-    let cssMin = Math.floor(profile.css_seconds_per100m / 60);
-    let cssSec = Math.round(profile.css_seconds_per100m % 60);
-    if (cssSec === 60) {
-      cssSec = 0;
-      cssMin += 1;
-    }
-    cssFormatted = `${cssMin}:${String(cssSec).padStart(2, "0")}`;
-  }
+  const cssFormatted = profile?.css_seconds_per100m == null
+    ? "N/A"
+    : formatDuration(profile.css_seconds_per100m);
 
   const movingTimeMin = Math.round(activity.duration_seconds / 60);
   const distanceKm = activity.distance_meters != null
@@ -507,7 +462,7 @@ serve(async (req, { db, userId }) => {
     .replace("{{avg_hr}}", avgHr)
     .replace("{{formatted_pace}}", formattedPace)
     .replace("{{avg_watts}}", avgWatts)
-    .replace("{{laps}}", formatLaps(laps, session.sport));
+    .replace("{{laps}}", () => splits);
 
   const response = await completion({
     max_completion_tokens: 1024,

@@ -6,7 +6,13 @@ import {
   type Library,
   lunaResponseFormat,
 } from "../_shared/plan-validation.ts";
-import { runQualityEvidence } from "../_shared/workouts.ts";
+import {
+  formatRecordedSegments,
+  type RecordedSegment,
+  runQualityEvidence,
+  summarizeWorkoutSegments,
+  workoutDetails,
+} from "../_shared/workouts.ts";
 import { coachTurn, isPlanningReady } from "./turn.ts";
 
 const today = "2026-12-29";
@@ -60,6 +66,188 @@ const dec27Laps = [
   average_heartrate,
   max_heartrate,
 }));
+
+function segment(
+  segment_index: number,
+  distance: number | null,
+  moving_time: number,
+  average_heartrate: number | null = null,
+  max_heartrate: number | null = null,
+): RecordedSegment {
+  return {
+    activity_id: dec27Run.id,
+    segment_index,
+    distance,
+    moving_time,
+    elapsed_time: moving_time,
+    average_heartrate,
+    max_heartrate,
+    average_speed: null,
+    average_watts: null,
+    label: null,
+  };
+}
+
+const dec27Segments = [
+  segment(0, 2860, 918, 138),
+  segment(1, 2000, 475, 169, 173),
+  segment(2, 360, 120, 162),
+  segment(3, 2000, 459, 174, 179),
+  segment(4, 350, 120, 165),
+  segment(5, 2000, 467, 177, 181),
+  segment(6, 1100, 368, 152),
+];
+const dec27Summary = "3×2 km @ 3:50–3:58/km, 2:00 recoveries";
+
+Deno.test("Dec 27 recorded reps replace conflicting lap evidence without combining intervals", () => {
+  const evidence = runQualityEvidence([dec27Run], dec27Laps, today, { vma: 18 }, dec27Segments);
+  assert.deepEqual(evidence.sessions, [{
+    date: "2026-12-27",
+    confidence: "recorded",
+    blocks: 3,
+    median_block_m: 2000,
+    work_total_m: 6000,
+    work_sec_km: 234,
+    hr_range: [169, 181],
+    summary: dec27Summary,
+  }]);
+  assert.deepEqual(evidence.best_sustained_sec_km, { "5min": 230, "10min": null, "20min": null });
+});
+
+Deno.test("recorded segments give Luna compact, ordered details and feedback the same paces", () => {
+  const result = summarizeWorkoutSegments(dec27Segments.toReversed(), "run");
+  assert.equal(result.summary, dec27Summary);
+  assert.deepEqual(result.segments.map((s) => s.role), [
+    "warm-up",
+    "rep",
+    "recovery",
+    "rep",
+    "recovery",
+    "rep",
+    "cool-down",
+  ]);
+  assert.deepEqual(result.segments[1], {
+    index: 2,
+    role: "rep",
+    duration: "7:55",
+    distance_km: 2,
+    pace: "3:58/km",
+    avg_hr: 169,
+  });
+  assert.equal(result.segments[5].pace, "3:54/km");
+  assert.ok(JSON.stringify(result).length < 850);
+  const text = formatRecordedSegments(dec27Segments, "run", { vma: 18 });
+  assert.ok(text.startsWith(`Recorded workout segments (primary structure):\n${dec27Summary}\n`));
+  assert.ok(text.includes("Segment 4: rep, 7:39, 2 km, 3:50/km, avg 174 bpm"));
+});
+
+Deno.test("Luna only gets laps for selected workouts missing recorded structure", () => {
+  const bike = { ...dec27Run, id: "bike", normalized_sport: "bike" };
+  const lap = { ...dec27Laps[0], activity_id: bike.id };
+  const other = { ...lap, activity_id: "older" };
+  const details = workoutDetails(
+    [dec27Run, bike],
+    [...dec27Laps, lap, other],
+    [...dec27Segments, { ...dec27Segments[0], activity_id: bike.id }],
+    { vma: 18 },
+  );
+  assert.deepEqual(details.laps, [lap]);
+  assert.deepEqual(details.workout_segments, [{
+    activity_id: dec27Run.id,
+    sport: "run",
+    ...summarizeWorkoutSegments(dec27Segments, "run"),
+  }]);
+});
+
+Deno.test("one recorded segment still uses inferred laps independently of other runs", () => {
+  const prior = { ...dec27Run, id: "prior", start_date_local: "2026-12-26" };
+  const laps = dec27Laps.map((lap) => ({ ...lap, activity_id: prior.id }));
+  const rows = [...dec27Segments, { ...dec27Segments[1], activity_id: prior.id }];
+  const evidence = runQualityEvidence([prior, dec27Run], laps, today, { vma: 18 }, rows);
+  assert.deepEqual(evidence.sessions.map((s) => [s.date, s.confidence, s.work_total_m]), [
+    ["2026-12-27", "recorded", 6000],
+    ["2026-12-26", "inferred", 3953],
+  ]);
+});
+
+Deno.test("two easy recorded segments suppress even convincing fast laps", () => {
+  const easy = [segment(0, 5000, 1620), segment(1, 5000, 1600)];
+  const result = summarizeWorkoutSegments(easy, "run");
+  assert.equal(result.summary, undefined);
+  assert.ok(result.segments.every((s) => !("role" in s)));
+  const evidence = runQualityEvidence([dec27Run], dec27Laps, today, {}, easy);
+  assert.deepEqual(evidence.sessions, []);
+  assert.deepEqual(evidence.best_sustained_sec_km, { "5min": null, "10min": null, "20min": null });
+});
+
+Deno.test("stationary segments with zero or missing distance preserve recovery time and distinct reps", () => {
+  const rows = [...dec27Segments];
+  rows[2] = segment(2, 0, 120);
+  rows[4] = segment(4, null, 120);
+  const result = summarizeWorkoutSegments(rows, "run");
+  assert.equal(result.summary, dec27Summary);
+  for (const index of [3, 5]) {
+    assert.deepEqual(result.segments[index - 1], { index, role: "recovery", duration: "2:00" });
+  }
+  const evidence = runQualityEvidence([dec27Run], [], today, {}, rows);
+  assert.equal(evidence.sessions[0].blocks, 3);
+  assert.equal(evidence.best_sustained_sec_km["10min"], null);
+});
+
+Deno.test("a continuous recorded tempo sets all sustained bests without inventing recoveries", () => {
+  const tempo = [segment(0, 2000, 660), segment(1, 5000, 1200), segment(2, 1000, 320)];
+  const result = summarizeWorkoutSegments(tempo, "run", { vma: 18 });
+  assert.deepEqual(result.segments.map((s) => s.role), ["warm-up", "rep", "cool-down"]);
+  assert.equal(result.summary, "1×5 km @ 4:00/km");
+  const evidence = runQualityEvidence([dec27Run], [], today, { vma: 18 }, tempo);
+  assert.equal(evidence.sessions[0].blocks, 1);
+  assert.deepEqual(evidence.best_sustained_sec_km, { "5min": 240, "10min": 240, "20min": 240 });
+});
+
+Deno.test("GPS jitter groups 2 km reps while pace uses the measured distances", () => {
+  const rows = [segment(0, 1992, 480), segment(1, 2004, 480), segment(2, 2008, 480)];
+  const result = summarizeWorkoutSegments(rows, "run", { monthPace: 310 });
+  assert.equal(result.summary, "3×2 km @ 3:59–4:01/km");
+  assert.deepEqual(result.segments.map((s) => s.distance_km), [1.992, 2.004, 2.008]);
+});
+
+Deno.test("recorded work respects monthly pace and VMA and preserves unequal distances", () => {
+  const rows = [segment(0, 1000, 250), segment(1, 0, 90), segment(2, 2000, 500)];
+  const result = summarizeWorkoutSegments(rows, "run", { monthPace: 310 });
+  assert.equal(result.summary, "2 reps (1–2 km) @ 4:10/km, 1:30 recovery");
+  assert.equal(summarizeWorkoutSegments(rows, "run", { monthPace: 310, vma: 18 }).summary, undefined);
+});
+
+Deno.test("swim summaries round to tens of meters and cap verbose labels", () => {
+  const label = "Rep 1 with a very long description from a third-party workout app";
+  const rows = [
+    { ...segment(0, 1496, 1500), label },
+    { ...segment(1, 1504, 1500), label: "Rep 2" },
+  ];
+  const result = summarizeWorkoutSegments(rows, "swim");
+  assert.equal(result.summary, "2×1500 m @ 1:40/100m");
+  assert.equal(result.segments[0].label, label.slice(0, 40));
+});
+
+Deno.test("bike and swim feedback use sport units and only assign roles from clear labels", () => {
+  const bike = [
+    { ...segment(0, 30000, 3600, 138.6), average_watts: 199.7, elapsed_time: 3615 },
+    { ...segment(1, 5000, 500), label: "Cool-down" },
+  ];
+  const text = formatRecordedSegments(bike, "bike");
+  assert.ok(text.includes("Segment 1: 1:00:15, 30 km, 30.0 km/h, 200 W, avg 139 bpm, 15s rest"));
+  assert.ok(text.includes("Segment 2: cool-down, 8:20, 5 km, 36.0 km/h"));
+  const swim = [
+    { ...segment(0, 200, 190), label: "Rep 1", elapsed_time: 200 },
+    { ...segment(1, null, 0), label: "Rest", elapsed_time: 20 },
+  ];
+  const pool = formatRecordedSegments(swim, "swim");
+  assert.ok(pool.includes("Segment 1: rep, Rep 1, 3:20, 200 m, 1:35/100m\n"));
+  assert.ok(pool.includes("Segment 2: recovery, Rest, 0:20, 20s rest"));
+  assert.ok(
+    summarizeWorkoutSegments(dec27Segments, "strength").segments.every((s) => !s.role && !s.pace),
+  );
+});
 
 Deno.test("Dec 27 laps show three fast blocks at 3:49/km without a continuous 10-minute effort", () => {
   const evidence = runQualityEvidence([dec27Run], dec27Laps.toReversed(), today, { vma: 18 });
@@ -374,13 +562,15 @@ const revised = {
 };
 
 Deno.test("pushback on an active plan produces a full Astra replacement against the live version", async () => {
-  const quality = runQualityEvidence([dec27Run], dec27Laps, today, { vma: 18 });
-  const { calls, saved, cards, warnings } = await runTurn([
+  const quality = runQualityEvidence([dec27Run], dec27Laps, today, { vma: 18 }, dec27Segments);
+  const details = workoutDetails([dec27Run], dec27Laps, dec27Segments, { vma: 18 });
+  const { calls, saved, cards, warnings, logs } = await runTurn([
     { ...escalation, profile_updates: null },
     revised,
   ], {
     context: {
       ...active,
+      ...details,
       profile: { ...profile, vma: 18 },
       metrics: { ...context.metrics, run: { ...context.metrics.run, quality_28d: quality } },
     },
@@ -396,6 +586,11 @@ Deno.test("pushback on an active plan produces a full Astra replacement against 
   assert.equal(data.task, "create_plan");
   assert.equal(data.plan.status, "active");
   assert.equal(data.calendar_grid.weeks.length, revised.weeks.length);
+  const lunaData = JSON.parse(luna.messages[1].content);
+  assert.deepEqual(lunaData.workout_segments, details.workout_segments);
+  assert.deepEqual(lunaData.laps, []);
+  assert.deepEqual(lunaData.metrics.run.quality_28d, quality);
+  assert.doesNotMatch(logs.join(" "), /workout_segments|quality_28d|3:58|avg_hr|laps/);
   assert.deepEqual(data.metrics.run.quality_28d, quality);
   assert.equal(saved.p_reply, revised.reply);
   assert.equal(saved.p_proposal?.base_plan_updated_at, active.plan.updated_at);
